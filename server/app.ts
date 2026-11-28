@@ -17,6 +17,27 @@ import {
   verifyCsrfForMutations,
 } from './security.ts';
 
+function normalizeFunctionRequestUrl(requestUrl: string | undefined): string | undefined {
+  if (!requestUrl) return requestUrl;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(requestUrl, 'http://localhost');
+  } catch {
+    return requestUrl;
+  }
+  if (parsedUrl.pathname !== '/api/index') return requestUrl;
+
+  const routePath = parsedUrl.searchParams.get('apiPath') ?? parsedUrl.searchParams.get('path');
+  if (routePath === null) return requestUrl;
+
+  parsedUrl.searchParams.delete('apiPath');
+  parsedUrl.searchParams.delete('path');
+  const normalizedPath = routePath.replace(/^\/+/, '');
+  const query = parsedUrl.searchParams.toString();
+  return `/api${normalizedPath ? `/${normalizedPath}` : ''}${query ? `?${query}` : ''}`;
+}
+
 export async function createBackendServer(): Promise<{
   app: express.Express;
   server: http.Server;
@@ -30,6 +51,11 @@ export async function createBackendServer(): Promise<{
   const app = express();
   const server = http.createServer(app);
 
+  app.use((req, _res, next) => {
+    const normalizedUrl = normalizeFunctionRequestUrl(req.url);
+    if (normalizedUrl) req.url = normalizedUrl;
+    next();
+  });
   app.set('trust proxy', 1);
   app.use(requestContextMiddleware);
   app.use(corsMiddleware);
@@ -54,6 +80,8 @@ export async function createBackendServer(): Promise<{
   server.on('upgrade', (request, socket, head) => {
     let pathname = '/';
     try {
+      const normalizedUrl = normalizeFunctionRequestUrl(request.url);
+      if (normalizedUrl) request.url = normalizedUrl;
       pathname = new URL(request.url || '/', 'http://localhost').pathname;
     } catch {
       socket.destroy();
