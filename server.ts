@@ -1,114 +1,12 @@
-import 'dotenv/config';
-import http from 'node:http';
 import path from 'node:path';
-import cookieParser from 'cookie-parser';
 import express from 'express';
-import { WebSocketServer } from 'ws';
-import { authenticateWsRequest, registerAuthRoutes } from './server/auth.ts';
-import { closeDatabase, initDatabase, isDatabaseReady } from './server/db.ts';
-import { addWebSocketClient, removeWebSocketClient } from './server/events.ts';
-import { registerMediaRoutes } from './server/media.ts';
-import { registerApiRoutes } from './server/routes.ts';
-import {
-  corsMiddleware,
-  requestContextMiddleware,
-  sendApiError,
-  verifyCsrfForMutations,
-} from './server/security.ts';
+import { closeDatabase } from './server/db.ts';
+import { createBackendServer } from './server/app.ts';
 
 async function startServer() {
-  const app = express();
-  const server = http.createServer(app);
+  const { app, server, shutdown: closeWebSockets } = await createBackendServer();
   const port = Number(process.env.PORT || 3000);
   const isProd = process.env.NODE_ENV === 'production';
-
-  app.set('trust proxy', 1);
-  app.use(requestContextMiddleware);
-  app.use(corsMiddleware);
-  app.use(cookieParser());
-  app.use(express.json({ limit: '4mb' }));
-  app.use(verifyCsrfForMutations);
-
-  await initDatabase();
-
-  registerAuthRoutes(app);
-  registerMediaRoutes(app);
-  registerApiRoutes(app);
-
-  app.all('/api/*', (_req, res) => {
-    sendApiError(res, 404, 'API_NOT_FOUND', 'API endpoint not found.');
-  });
-
-  // Real-time WebSocket upgrade handler on /api/v1/ws
-  const wss = new WebSocketServer({ noServer: true });
-  server.on('upgrade', (request, socket, head) => {
-    let pathname = '/';
-    try {
-      pathname = new URL(request.url || '/', 'http://localhost').pathname;
-    } catch {
-      socket.destroy();
-      return;
-    }
-
-    if (pathname !== '/api/v1/ws') {
-      return;
-    }
-
-    const onSocketError = () => {
-      socket.destroy();
-    };
-    socket.on('error', onSocketError);
-
-    void (async () => {
-      try {
-        const auth = await authenticateWsRequest(request);
-        socket.removeListener('error', onSocketError);
-        if (socket.destroyed) return;
-
-        if (!auth) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          addWebSocketClient(auth.userId, ws);
-          try {
-            ws.send(JSON.stringify({ type: 'ws:connected', userId: auth.userId }));
-          } catch {
-            // ignore
-          }
-
-          const heartbeat = setInterval(() => {
-            if (ws.readyState === ws.OPEN) {
-              ws.ping();
-            }
-          }, 25000);
-
-          ws.on('close', () => {
-            clearInterval(heartbeat);
-            removeWebSocketClient(auth.userId, ws);
-          });
-
-          ws.on('error', () => {
-            clearInterval(heartbeat);
-            removeWebSocketClient(auth.userId, ws);
-          });
-        });
-      } catch {
-        socket.removeListener('error', onSocketError);
-        if (!socket.destroyed) {
-          socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
-          socket.destroy();
-        }
-      }
-    })();
-  });
-
-  app.get('/healthz', (_req, res) => {
-    const ready = isDatabaseReady();
-    res.status(ready ? 200 : 503).json({ ok: ready });
-  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -148,7 +46,7 @@ async function startServer() {
 
   const shutdown = (signal: string) => {
     console.info(`[zephyrix] Received ${signal}, shutting down gracefully...`);
-    wss.close();
+    closeWebSockets();
     server.close(() => {
       void closeDatabase().finally(() => process.exit(0));
     });

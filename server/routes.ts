@@ -782,7 +782,7 @@ export function registerApiRoutes(app: Express): void {
               now,
             ]);
           });
-          publishToUsers([targetUserId], { type: 'chat:updated', chatId });
+          await publishToUsers([targetUserId], { type: 'chat:updated', chatId });
         }
 
         const summary = (await getChatSummariesForUser(userId)).find((c) => c.id === chatId);
@@ -826,7 +826,7 @@ export function registerApiRoutes(app: Express): void {
       });
 
       if (extraMembers.length > 0) {
-        publishToUsers(extraMembers, { type: 'chat:updated', chatId });
+        await publishToUsers(extraMembers, { type: 'chat:updated', chatId });
       }
 
       const summary = (await getChatSummariesForUser(userId)).find((c) => c.id === chatId);
@@ -1035,7 +1035,7 @@ export function registerApiRoutes(app: Express): void {
         targetId,
       ]);
       await publishToChat(chatId, { type: 'chat:updated', chatId });
-      publishToUsers([targetId], { type: 'chat:updated', chatId });
+      await publishToUsers([targetId], { type: 'chat:updated', chatId });
       res.json({ ok: true });
     })
   );
@@ -1086,7 +1086,7 @@ export function registerApiRoutes(app: Express): void {
         userId,
       ]);
 
-      publishToUsers([userId], { type: 'chat:updated', chatId });
+      await publishToUsers([userId], { type: 'chat:updated', chatId });
       res.json({
         ok: true,
         pinnedAt: updated?.pinned_at ?? null,
@@ -1434,8 +1434,8 @@ export function registerApiRoutes(app: Express): void {
            ON CONFLICT(message_id, user_id) DO NOTHING`,
           [msgId, userId, nowIso()]
         );
-        publishToUsers([userId], { type: 'message:hidden', chatId: msg.chat_id, messageIds: [msgId] });
-        publishToUsers([userId], { type: 'chat:updated', chatId: msg.chat_id });
+        await publishToUsers([userId], { type: 'message:hidden', chatId: msg.chat_id, messageIds: [msgId] });
+        await publishToUsers([userId], { type: 'chat:updated', chatId: msg.chat_id });
         res.json({ ok: true, scope: 'me', messageId: msgId });
         return;
       }
@@ -1533,8 +1533,8 @@ export function registerApiRoutes(app: Express): void {
           byChat.set(row.chat_id, list);
         }
         for (const [chatId, messageIds] of byChat.entries()) {
-          publishToUsers([userId], { type: 'message:hidden', chatId, messageIds });
-          publishToUsers([userId], { type: 'chat:updated', chatId });
+          await publishToUsers([userId], { type: 'message:hidden', chatId, messageIds });
+          await publishToUsers([userId], { type: 'chat:updated', chatId });
         }
         res.json({ ok: true, scope: 'me', deletedIds: rows.map((r) => r.id) });
         return;
@@ -1890,7 +1890,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       for (const item of newlyCreatedUsers) {
-        publishToUsers([item.userId], { type: 'chat:updated', chatId: item.chatId });
+        await publishToUsers([item.userId], { type: 'chat:updated', chatId: item.chatId });
       }
 
       const hydratedMessages: Record<string, unknown>[] = [];
@@ -2153,7 +2153,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       for (const item of newlyCreatedUsers) {
-        publishToUsers([item.userId], { type: 'chat:updated', chatId: item.chatId });
+        await publishToUsers([item.userId], { type: 'chat:updated', chatId: item.chatId });
       }
 
       const hydratedMessages: Record<string, unknown>[] = [];

@@ -244,7 +244,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
   const pool = new Pool({
     connectionString: pgConfig.connectionString,
     ssl: pgConfig.ssl,
-    max: 10,
+    max: process.env.VERCEL === '1' ? 2 : 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 15_000,
   });
@@ -677,9 +677,14 @@ export async function initDatabase(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl) {
     await initPostgres(databaseUrl);
-  } else {
-    await initSqlite();
+    return;
   }
+
+  if (process.env.VERCEL_ENV === 'production' || process.env.VERCEL_ENV === 'preview') {
+    throw new Error('DATABASE_URL is required for Vercel production and preview deployments.');
+  }
+
+  await initSqlite();
 }
 
 function getSqliteDb(): DatabaseSync {

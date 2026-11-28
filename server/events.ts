@@ -1,6 +1,7 @@
 import type { Response } from 'express';
 import { WebSocket } from 'ws';
 import { dbAll } from './db.ts';
+import { getRedisClient, getRedisSubscriber, redisNamespaceKey } from './redis.ts';
 
 export interface ReactionUserSummary {
   id: string;
@@ -44,6 +45,61 @@ export type LiveEventPayload =
 
 const userStreams = new Map<string, Set<Response>>();
 const userWebSockets = new Map<string, Set<WebSocket>>();
+const eventChannel = redisNamespaceKey('live-events');
+let eventBusInitialized = false;
+
+type EventEnvelope = { userIds: string[]; event: LiveEventPayload };
+
+function deliverToLocalUsers(userIds: string[], event: LiveEventPayload): void {
+  const json = JSON.stringify(event);
+  const sseFrame = `data: ${json}\n\n`;
+  for (const uid of new Set(userIds)) {
+    const sseSockets = userStreams.get(uid);
+    if (sseSockets) {
+      for (const res of sseSockets) {
+        try {
+          res.write(sseFrame);
+        } catch {
+          // Ignore broken SSE pipe; close handler cleans up
+        }
+      }
+    }
+
+    const wsSockets = userWebSockets.get(uid);
+    if (wsSockets) {
+      for (const ws of wsSockets) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(json);
+          } catch {
+            // Ignore closed socket
+          }
+        }
+      }
+    }
+  }
+}
+
+export async function initializeEventBus(): Promise<void> {
+  if (eventBusInitialized) return;
+  const subscriber = getRedisSubscriber();
+  if (!subscriber) return;
+
+  subscriber.on('message', (channel, message) => {
+    if (channel !== eventChannel) return;
+    try {
+      const envelope = JSON.parse(message) as EventEnvelope;
+      if (Array.isArray(envelope.userIds) && envelope.event && typeof envelope.event.type === 'string') {
+        deliverToLocalUsers(envelope.userIds, envelope.event);
+      }
+    } catch (error) {
+      console.error('[redis] Ignored malformed realtime event:', error instanceof Error ? error.message : 'unknown');
+    }
+  });
+
+  await subscriber.subscribe(eventChannel);
+  eventBusInitialized = true;
+}
 
 export function addEventStream(userId: string, res: Response): void {
   let set = userStreams.get(userId);
@@ -87,33 +143,21 @@ export function isUserConnectedSse(userId: string): boolean {
   return Boolean((sse && sse.size > 0) || (ws && ws.size > 0));
 }
 
-export function publishToUsers(userIds: string[], event: LiveEventPayload): void {
-  const json = JSON.stringify(event);
-  const sseFrame = `data: ${json}\n\n`;
-  for (const uid of new Set(userIds)) {
-    const sseSockets = userStreams.get(uid);
-    if (sseSockets) {
-      for (const res of sseSockets) {
-        try {
-          res.write(sseFrame);
-        } catch {
-          // Ignore broken SSE pipe; close handler cleans up
-        }
-      }
-    }
+export async function publishToUsers(userIds: string[], event: LiveEventPayload): Promise<void> {
+  const recipients = Array.from(new Set(userIds));
+  const client = getRedisClient();
+  if (!client) {
+    deliverToLocalUsers(recipients, event);
+    return;
+  }
 
-    const wsSockets = userWebSockets.get(uid);
-    if (wsSockets) {
-      for (const ws of wsSockets) {
-        if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(json);
-          } catch {
-            // Ignore closed socket
-          }
-        }
-      }
-    }
+  const envelope: EventEnvelope = { userIds: recipients, event };
+  try {
+    const subscriberCount = await client.publish(eventChannel, JSON.stringify(envelope));
+    if (subscriberCount === 0) deliverToLocalUsers(recipients, event);
+  } catch (error) {
+    console.error('[redis] Realtime event publish failed:', error instanceof Error ? error.message : 'unknown');
+    deliverToLocalUsers(recipients, event);
   }
 }
 
@@ -123,7 +167,7 @@ export async function publishToChat(chatId: string, event: LiveEventPayload, exc
     [chatId]
   );
   const targets = rows.map((r) => r.user_id).filter((id) => id !== excludeUserId);
-  publishToUsers(targets, event);
+  await publishToUsers(targets, event);
 }
 
 export async function publishReactionToChat(
@@ -146,7 +190,7 @@ export async function publishReactionToChat(
       reactedByMe: g.userIds.has(uid),
       users: g.users,
     }));
-    publishToUsers([uid], {
+    await publishToUsers([uid], {
       type: 'message:reaction',
       chatId,
       messageId,

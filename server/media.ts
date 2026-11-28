@@ -1,11 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import type { Express, Request } from 'express';
 import multer from 'multer';
 import { requireAuth, type AuthRequest } from './auth.ts';
 import { getDataDir } from './db.ts';
-import { sendApiError } from './security.ts';
+import { getRedisClient, redisNamespaceKey } from './redis.ts';
+import {
+  assertMediaStorageConfiguration,
+  createMediaUploadForm,
+  getRemoteMediaObject,
+  headRemoteMediaObject,
+  isRemoteMediaStorageEnabled,
+  putRemoteMediaObject,
+} from './storage.ts';
+import { asyncRoute, sendApiError } from './security.ts';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 
@@ -110,8 +120,190 @@ const uploadMiddleware = multer({
   },
 });
 
+interface UploadMetadata {
+  originalName: string;
+  mimeType: string;
+  ext: string;
+  sizeBytes: number;
+  durationMs: number;
+  kind: 'image' | 'video' | 'voice' | 'document';
+}
+
+interface PendingUpload extends UploadMetadata {
+  userId: string;
+  storageKey: string;
+}
+
+function parseUploadMetadata(
+  body: unknown,
+  rawName: string,
+  rawMime: string,
+  sizeBytes: number
+): { value: UploadMetadata } | { error: { status: number; code: string; message: string } } {
+  const bodyRecord = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const normalizedName = path.basename(String(rawName || 'file').replace(/\\/g, '/')).slice(0, 180);
+  const resolved = resolveUploadMimeAndExt(rawMime, normalizedName);
+  if (!resolved) {
+    return {
+      error: {
+        status: 415,
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+        message: `File type "${rawMime}" is not supported.`,
+      },
+    };
+  }
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
+    return { error: { status: 413, code: 'FILE_TOO_LARGE', message: 'Maximum allowed file size is 25 MB.' } };
+  }
+
+  const durationRaw = Number(bodyRecord.durationMs || 0);
+  const durationMs = Number.isFinite(durationRaw) && durationRaw >= 0 ? Math.min(durationRaw, 3_600_000) : 0;
+  const requestedKind = bodyRecord.kind === 'voice' ? 'voice' : undefined;
+  return {
+    value: {
+      originalName: normalizedName || `file${resolved.ext}`,
+      mimeType: resolved.mimeType,
+      ext: resolved.ext,
+      sizeBytes,
+      durationMs,
+      kind: classifyMediaKind(resolved.mimeType, requestedKind),
+    },
+  };
+}
+
+function setMediaResponseHeaders(req: Request, res: import('express').Response, filename: string, mimeType: string): void {
+  const wantsInline = req.query.inline === '1' || req.query.inline === 'true';
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+  const isMediaStream = mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType.startsWith('audio/');
+  if (isMediaStream) return;
+
+  if (wantsInline && INLINE_PREVIEWABLE_DOC_MIMES.has(mimeType)) {
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    if (mimeType !== 'application/pdf') res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  } else {
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  }
+}
+
+function isSafeOwnerId(ownerId: string): boolean {
+  return /^[a-f0-9-]{36}$/i.test(ownerId);
+}
+
 export function registerMediaRoutes(app: Express): void {
-  const uploadsRoot = getUploadsDir();
+  assertMediaStorageConfiguration();
+  const remoteStorage = isRemoteMediaStorageEnabled();
+  const uploadsRoot = remoteStorage ? null : getUploadsDir();
+
+  app.post(
+    '/api/v1/media/upload-url',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      const body = req.body as Record<string, unknown>;
+      const rawMime = String(body?.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      const parsed = parseUploadMetadata(body, String(body?.originalName || 'file'), rawMime, Number(body?.sizeBytes));
+      if ('error' in parsed) {
+        sendApiError(res, parsed.error.status, parsed.error.code, parsed.error.message);
+        return;
+      }
+      if (!remoteStorage) {
+        res.json({ uploadUrl: null });
+        return;
+      }
+
+      const userId = String(req.authUser?.id || '');
+      if (!isSafeOwnerId(userId)) {
+        sendApiError(res, 401, 'UNAUTHORIZED', 'Authentication is required to upload media.');
+        return;
+      }
+
+      const metadata = parsed.value;
+      const filename = `${crypto.randomUUID()}${metadata.ext}`;
+      const storageKey = `${userId}/${filename}`;
+      const redis = getRedisClient();
+      if (!redis) {
+        sendApiError(res, 503, 'UPLOAD_STORAGE_UNAVAILABLE', 'Media upload storage is temporarily unavailable.');
+        return;
+      }
+
+      const uploadForm = await createMediaUploadForm(storageKey, metadata.mimeType, MAX_UPLOAD_BYTES);
+      const pendingUpload: PendingUpload = { ...metadata, userId, storageKey };
+      await redis.set(redisNamespaceKey(`upload-intent:${storageKey}`), JSON.stringify(pendingUpload), 'EX', 600);
+      res.json({ uploadUrl: uploadForm.url, fields: uploadForm.fields, storageKey });
+    })
+  );
+
+  app.post(
+    '/api/v1/media/upload-complete',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!remoteStorage) {
+        sendApiError(res, 404, 'UPLOAD_NOT_FOUND', 'Upload completion endpoint is unavailable.');
+        return;
+      }
+
+      const userId = String(req.authUser?.id || '');
+      const storageKey = String((req.body as { storageKey?: string })?.storageKey || '');
+      const match = /^([a-f0-9-]{36})\/([a-f0-9-]{36}\.[a-z0-9]{1,8})$/i.exec(storageKey);
+      if (!match || match[1].toLowerCase() !== userId.toLowerCase() || !SAFE_FILENAME_RE.test(match[2])) {
+        sendApiError(res, 400, 'INVALID_UPLOAD', 'Invalid media upload reference.');
+        return;
+      }
+
+      const redis = getRedisClient();
+      if (!redis) {
+        sendApiError(res, 503, 'UPLOAD_STORAGE_UNAVAILABLE', 'Media upload storage is temporarily unavailable.');
+        return;
+      }
+      const intentKey = redisNamespaceKey(`upload-intent:${storageKey}`);
+      const intentValue = await redis.get(intentKey);
+      if (!intentValue) {
+        sendApiError(res, 410, 'UPLOAD_EXPIRED', 'Media upload expired. Please try again.');
+        return;
+      }
+
+      let pendingUpload: PendingUpload;
+      try {
+        pendingUpload = JSON.parse(intentValue) as PendingUpload;
+      } catch {
+        await redis.del(intentKey);
+        sendApiError(res, 400, 'INVALID_UPLOAD', 'Invalid media upload reference.');
+        return;
+      }
+      if (pendingUpload.userId.toLowerCase() !== userId.toLowerCase() || pendingUpload.storageKey !== storageKey) {
+        sendApiError(res, 403, 'FORBIDDEN_UPLOAD', 'This media upload does not belong to the current user.');
+        return;
+      }
+
+      let storedObject;
+      try {
+        storedObject = await headRemoteMediaObject(storageKey);
+      } catch {
+        sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Uploaded media was not found.');
+        return;
+      }
+      if (storedObject.ContentLength !== pendingUpload.sizeBytes || storedObject.ContentType !== pendingUpload.mimeType) {
+        sendApiError(res, 400, 'UPLOAD_VALIDATION_FAILED', 'Uploaded file details did not match the upload request.');
+        return;
+      }
+
+      await redis.del(intentKey);
+      res.status(201).json({
+        attachment: {
+          storageKey,
+          url: `/api/v1/media/file/${match[1]}/${match[2]}`,
+          originalName: pendingUpload.originalName,
+          mimeType: pendingUpload.mimeType,
+          kind: pendingUpload.kind,
+          sizeBytes: pendingUpload.sizeBytes,
+          durationMs: pendingUpload.durationMs,
+          checksum: '',
+        },
+      });
+    })
+  );
 
   app.post('/api/v1/media/upload', requireAuth, (req: AuthRequest, res) => {
     uploadMiddleware.single('file')(req as Request, res, (multerErr) => {
@@ -131,45 +323,46 @@ export function registerMediaRoutes(app: Express): void {
       }
 
       const rawMime = (file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
-      const resolved = resolveUploadMimeAndExt(rawMime, file.originalname || 'file');
-      if (!resolved) {
-        sendApiError(res, 415, 'UNSUPPORTED_MEDIA_TYPE', `File type "${rawMime}" is not supported.`);
+      const parsed = parseUploadMetadata(req.body, file.originalname || 'file', rawMime, file.size);
+      if ('error' in parsed) {
+        sendApiError(res, parsed.error.status, parsed.error.code, parsed.error.message);
         return;
       }
 
-      try {
-        const { mimeType, ext } = resolved;
-        const safeName = `${crypto.randomUUID()}${ext}`;
-        const destPath = path.resolve(uploadsRoot, safeName);
-        if (!destPath.startsWith(uploadsRoot + path.sep)) {
-          sendApiError(res, 400, 'INVALID_PATH', 'Invalid storage path.');
-          return;
+      void (async () => {
+        const metadata = parsed.value;
+        const userId = String(req.authUser?.id || '');
+        const filename = `${crypto.randomUUID()}${metadata.ext}`;
+        const storageKey = remoteStorage ? `${userId}/${filename}` : filename;
+        if (remoteStorage) {
+          await putRemoteMediaObject(storageKey, file.buffer, metadata.mimeType);
+        } else {
+          if (!uploadsRoot) throw new Error('Local upload directory is unavailable.');
+          const destPath = path.resolve(uploadsRoot, filename);
+          if (!destPath.startsWith(uploadsRoot + path.sep)) throw new Error('Invalid local storage path.');
+          fs.writeFileSync(destPath, file.buffer);
         }
 
-        fs.writeFileSync(destPath, file.buffer);
         const checksum = crypto.createHash('sha256').update(file.buffer).digest('hex');
-        const durationRaw = Number((req.body as { durationMs?: string | number })?.durationMs || 0);
-        const durationMs = Number.isFinite(durationRaw) && durationRaw >= 0 ? Math.min(durationRaw, 3_600_000) : 0;
-        const requestedKind = (req.body as { kind?: string })?.kind;
-        const kind = classifyMediaKind(mimeType, requestedKind);
-        const url = `/api/v1/media/file/${safeName}`;
-
+        const url = remoteStorage
+          ? `/api/v1/media/file/${userId}/${filename}`
+          : `/api/v1/media/file/${filename}`;
         res.status(201).json({
           attachment: {
-            storageKey: safeName,
+            storageKey,
             url,
-            originalName: path.basename(file.originalname || `file${ext}`).slice(0, 180),
-            mimeType,
-            kind,
+            originalName: metadata.originalName,
+            mimeType: metadata.mimeType,
+            kind: metadata.kind,
             sizeBytes: file.size,
-            durationMs,
+            durationMs: metadata.durationMs,
             checksum,
           },
         });
-      } catch (err) {
-        console.error('[media] Failed to store upload:', err instanceof Error ? err.message : 'unknown');
+      })().catch((error) => {
+        console.error('[media] Failed to store upload:', error instanceof Error ? error.message : 'unknown');
         sendApiError(res, 500, 'MEDIA_STORE_FAILED', 'Failed to save uploaded file on server.');
-      }
+      });
     });
   });
 
@@ -179,13 +372,21 @@ export function registerMediaRoutes(app: Express): void {
       sendApiError(res, 400, 'INVALID_FILENAME', 'Invalid media filename.');
       return;
     }
-
-    const resolvedPath = path.resolve(uploadsRoot, filename);
-    if (!resolvedPath.startsWith(uploadsRoot + path.sep)) {
-      sendApiError(res, 403, 'FORBIDDEN_PATH', 'Access denied.');
+    if (remoteStorage) {
+      sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Media file not found.');
       return;
     }
 
+    const localRoot = uploadsRoot;
+    if (!localRoot) {
+      sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Media file not found.');
+      return;
+    }
+    const resolvedPath = path.resolve(localRoot, filename);
+    if (!resolvedPath.startsWith(localRoot + path.sep)) {
+      sendApiError(res, 403, 'FORBIDDEN_PATH', 'Access denied.');
+      return;
+    }
     if (!fs.existsSync(resolvedPath)) {
       sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Media file not found.');
       return;
@@ -193,28 +394,43 @@ export function registerMediaRoutes(app: Express): void {
 
     const ext = path.extname(filename).toLowerCase();
     const matchedMime = EXT_TO_CANONICAL_MIME[ext] || 'application/octet-stream';
-    const wantsInline = req.query.inline === '1' || req.query.inline === 'true';
+    setMediaResponseHeaders(req, res, filename, matchedMime);
+    res.sendFile(resolvedPath);
+  });
 
-    res.setHeader('Content-Type', matchedMime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-
-    const isMediaStream =
-      matchedMime.startsWith('image/') ||
-      matchedMime.startsWith('video/') ||
-      matchedMime.startsWith('audio/');
-
-    if (!isMediaStream) {
-      if (wantsInline && INLINE_PREVIEWABLE_DOC_MIMES.has(matchedMime)) {
-        res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-        if (matchedMime !== 'application/pdf') {
-          res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-        }
-      } else {
-        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      }
+  app.get('/api/v1/media/file/:ownerId/:filename', (req, res) => {
+    const ownerId = String(req.params.ownerId || '').trim();
+    const filename = String(req.params.filename || '').trim();
+    if (!remoteStorage || !isSafeOwnerId(ownerId) || !SAFE_FILENAME_RE.test(filename)) {
+      sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Media file not found.');
+      return;
     }
 
-    res.sendFile(resolvedPath);
+    const key = `${ownerId}/${filename}`;
+    void getRemoteMediaObject(key, req.headers.range)
+      .then((storedObject) => {
+        const body = storedObject.Body as Readable | undefined;
+        if (!body || typeof body.pipe !== 'function') {
+          sendApiError(res, 404, 'MEDIA_NOT_FOUND', 'Media file not found.');
+          return;
+        }
+
+        const ext = path.extname(filename).toLowerCase();
+        const matchedMime = EXT_TO_CANONICAL_MIME[ext] || storedObject.ContentType || 'application/octet-stream';
+        setMediaResponseHeaders(req, res, filename, matchedMime);
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (storedObject.ContentLength !== undefined) res.setHeader('Content-Length', storedObject.ContentLength);
+        if (storedObject.ContentRange) {
+          res.status(206);
+          res.setHeader('Content-Range', storedObject.ContentRange);
+        }
+        body.on('error', () => res.destroy());
+        body.pipe(res);
+      })
+      .catch((error) => {
+        const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+        sendApiError(res, status === 404 ? 404 : 500, status === 404 ? 'MEDIA_NOT_FOUND' : 'MEDIA_READ_FAILED',
+          status === 404 ? 'Media file not found.' : 'Failed to read media file.');
+      });
   });
 }

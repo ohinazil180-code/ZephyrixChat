@@ -19,7 +19,8 @@ export function getInMemoryToken(): string | null {
 }
 
 export function wsUrl(path: string): string {
-  const base = API_ORIGIN || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
+  const browserOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const base = import.meta.env.PROD ? browserOrigin : API_ORIGIN || browserOrigin;
   const parsed = new URL(path, base);
   parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
   if (inMemoryToken && !parsed.searchParams.has('token')) {
@@ -103,14 +104,51 @@ export async function uploadMediaFile(
   options: { durationMs?: number; kind?: 'voice' } = {}
 ): Promise<MessageAttachment> {
   const processed = await compressImageIfNeeded(file);
+  const plan = await apiFetch<{
+    uploadUrl: string | null;
+    fields?: Record<string, string>;
+    storageKey?: string;
+  }>('/api/v1/media/upload-url', {
+    method: 'POST',
+    body: JSON.stringify({
+      originalName: processed.name || file.name || 'upload.bin',
+      mimeType: processed.type || file.type || 'application/octet-stream',
+      sizeBytes: processed.size,
+      durationMs: options.durationMs || 0,
+      kind: options.kind,
+    }),
+  });
+
+  if (plan.uploadUrl && plan.fields && plan.storageKey) {
+    const uploadForm = new FormData();
+    for (const [name, value] of Object.entries(plan.fields)) {
+      uploadForm.append(name, value);
+    }
+    uploadForm.append('file', processed, processed.name || file.name || 'upload.bin');
+
+    const uploadResponse = await fetch(plan.uploadUrl, {
+      method: 'POST',
+      body: uploadForm,
+      credentials: 'omit',
+    });
+    if (!uploadResponse.ok) {
+      throw new ApiError(uploadResponse.status, 'MEDIA_UPLOAD_FAILED', 'Unable to upload media file.');
+    }
+
+    const completed = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload-complete', {
+      method: 'POST',
+      body: JSON.stringify({ storageKey: plan.storageKey }),
+    });
+    return {
+      ...completed.attachment,
+      url: apiUrl(completed.attachment.url),
+    };
+  }
+
   const form = new FormData();
-  form.append('file', processed, processed.name || 'upload.bin');
-  if (options.durationMs) {
-    form.append('durationMs', String(options.durationMs));
-  }
-  if (options.kind) {
-    form.append('kind', options.kind);
-  }
+  form.append('file', processed, processed.name || file.name || 'upload.bin');
+  if (options.durationMs) form.append('durationMs', String(options.durationMs));
+  if (options.kind) form.append('kind', options.kind);
 
   const res = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload', {
     method: 'POST',
