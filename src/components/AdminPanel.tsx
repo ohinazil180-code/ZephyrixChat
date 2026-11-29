@@ -76,6 +76,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [chats, setChats] = useState<AdminChat[]>([]);
   const [bots, setBots] = useState<BotConfig[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [userSearch, setUserSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -139,6 +140,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [open, currentUser.is_admin]);
 
   if (!open || !currentUser.is_admin) return null;
+
+  const filteredUsers = users.filter((adminUser) => {
+    const query = userSearch.trim().toLowerCase();
+    return !query || [adminUser.display_name, adminUser.username, adminUser.email].some((value) =>
+      value.toLowerCase().includes(query)
+    );
+  });
 
   const handleToggleAdmin = async (userId: string, currentAdmin: number) => {
     const nextAdmin = currentAdmin === 0;
@@ -495,8 +503,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                 </div>
 
+                <label className="block">
+                  <span className="sr-only">Search users by name, username, or email</span>
+                  <input
+                    type="search"
+                    value={userSearch}
+                    onChange={(event) => setUserSearch(event.target.value)}
+                    placeholder="Search users by name, username, or email"
+                    className="w-full min-h-11 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#0B101B] px-3.5 text-sm outline-none focus:ring-2 focus:ring-indigo-500/50"
+                  />
+                </label>
+                <p className="text-xs text-slate-400" aria-live="polite">
+                  Showing {filteredUsers.length} of {users.length} users
+                </p>
+
                 <div className="grid gap-3">
-                  {users.map((u) => (
+                  {filteredUsers.length === 0 ? (
+                    <p className="rounded-xl border border-slate-200 dark:border-white/10 p-6 text-center text-sm text-slate-400">
+                      No users match this search.
+                    </p>
+                  ) : filteredUsers.map((u) => (
                     <div
                       key={u.id}
                       className="p-4 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3"

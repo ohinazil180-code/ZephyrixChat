@@ -384,17 +384,25 @@ export const ChatStage: React.FC<ChatStageProps> = ({
     e.target.value = '';
     if (files.length === 0) return;
 
-    setComposerError(null);
+    const availableSlots = Math.max(0, 6 - pendingAttachments.length);
+    if (availableSlots === 0) {
+      setComposerError('You can attach up to 6 files per message.');
+      return;
+    }
+
+    const filesToUpload = files.slice(0, availableSlots);
+    setComposerError(
+      files.length > availableSlots ? `Only ${availableSlots} more file(s) can be attached.` : null
+    );
     setUploading(true);
     try {
-      const uploaded: MessageAttachment[] = [];
-      for (const file of files.slice(0, 6)) {
-        const att = await uploadMediaFile(file);
-        uploaded.push(att);
+      for (const file of filesToUpload) {
+        const attachment = await uploadMediaFile(file);
+        setPendingAttachments((previous) => [...previous, attachment].slice(0, 6));
       }
-      setPendingAttachments((prev) => [...prev, ...uploaded].slice(0, 6));
     } catch (err) {
-      setComposerError(err instanceof ApiError ? err.message : t.uploadError);
+      const reason = err instanceof ApiError ? err.message : t.uploadError;
+      setComposerError(`Some files could not be uploaded. Successfully uploaded files are still attached. ${reason}`);
     } finally {
       setUploading(false);
     }
