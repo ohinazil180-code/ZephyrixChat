@@ -7,7 +7,7 @@
   "rewrites": [
     {
       "source": "/api/:apiPath*",
-      "destination": "/api/index"
+      "destination": "/api/index?apiPath=:apiPath*"
     }
   ],
   "headers": [
