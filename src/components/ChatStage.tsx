@@ -937,16 +937,27 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           )}
 
           {chat.type === 'group' && (
-            <button
-              type="button"
-              onClick={() => onStartCall('group')}
-              title={t.groupCall}
-              aria-label={t.groupCall}
-              className="min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold bg-indigo-600/10 text-indigo-600 dark:text-sky-400 hover:bg-indigo-600/20 transition-colors"
-            >
-              <Video className="w-4 h-4" />
-              <span className="hidden sm:inline">{t.groupCall}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onStartCall('audio')}
+                title={`${t.groupCall} · ${t.audioCall}`}
+                aria-label={`${t.groupCall} · ${t.audioCall}`}
+                className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-sky-400 transition-colors"
+              >
+                <Phone className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onStartCall('group')}
+                title={t.groupCall}
+                aria-label={t.groupCall}
+                className="min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold bg-indigo-600/10 text-indigo-600 dark:text-sky-400 hover:bg-indigo-600/20 transition-colors"
+              >
+                <Video className="w-4 h-4" />
+                <span className="hidden sm:inline">{t.groupCall}</span>
+              </button>
+            </>
           )}
 
           <button

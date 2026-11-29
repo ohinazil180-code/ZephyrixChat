@@ -1,3 +1,4 @@
+import './server/env.ts';
 import path from 'node:path';
 import express from 'express';
 import { closeDatabase } from './server/db.ts';

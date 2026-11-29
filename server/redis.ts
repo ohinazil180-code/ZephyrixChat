@@ -17,7 +17,7 @@ export async function initializeRedis(): Promise<void> {
   if (initialization) return initialization;
 
   initialization = (async () => {
-    const url = process.env.REDIS_URL?.trim();
+    const url = process.env.REDIS_URL?.trim() || process.env.KV_URL?.trim() || '';
     if (!url) {
       if (isVercelProductionOrPreview()) {
         throw new Error('REDIS_URL is required for Vercel production and preview deployments.');

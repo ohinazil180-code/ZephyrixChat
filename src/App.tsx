@@ -68,6 +68,7 @@ export default function App() {
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [incomingCall, setIncomingCall] = useState<IncomingCallInvite | null>(null);
+  const [callStartError, setCallStartError] = useState<string | null>(null);
   const [pendingDirectReply, setPendingDirectReply] = useState<PendingDirectReply | null>(null);
 
   const isOnline = useOnlineStatus();
@@ -250,6 +251,7 @@ export default function App() {
           });
         } else if (evt.type === 'call:ended' && evt.callId) {
           setIncomingCall((cur) => (cur?.callId === evt.callId ? null : cur));
+          setActiveCall((cur) => (cur?.callId === evt.callId ? null : cur));
         }
       } catch {
         // ignore malformed event frames
@@ -424,6 +426,7 @@ export default function App() {
           body: JSON.stringify({ chatId: activeChat.id, callType }),
         }
       );
+      setCallStartError(null);
       setActiveCall({
         callId: res.callId,
         chatId: res.chatId,
@@ -432,15 +435,8 @@ export default function App() {
         callType: res.callType,
         isGroup: activeChat.type === 'group' || callType === 'group',
       });
-    } catch {
-      setActiveCall({
-        callId: crypto.randomUUID(),
-        chatId: activeChat.id,
-        roomId: activeChat.zegoRoomId,
-        title: activeChat.title,
-        callType,
-        isGroup: activeChat.type === 'group' || callType === 'group',
-      });
+    } catch (err) {
+      setCallStartError(err instanceof Error ? err.message : 'Unable to start the call.');
     }
   };
 
@@ -757,6 +753,8 @@ export default function App() {
         onAcceptIncoming={handleAcceptIncomingCall}
         onDeclineIncoming={handleDeclineIncomingCall}
         onEndCall={handleEndActiveCall}
+        callStartError={callStartError}
+        onDismissCallError={() => setCallStartError(null)}
       />
 
       <MediaLightbox attachment={lightboxAtt} onClose={() => setLightboxAtt(null)} />

@@ -161,7 +161,7 @@ async function seedSuperAdminFromEnv(): Promise<void> {
     }
 
     const existingAdmin = await dbGet<{ id: string; is_admin: number; password_hash: string }>(
-      `SELECT id, is_admin, password_hash FROM users WHERE email = ? AND deleted_at IS NULL LIMIT 1`,
+      `SELECT id, is_admin, password_hash FROM users WHERE LOWER(email) = ? AND deleted_at IS NULL LIMIT 1`,
       [adminEmail]
     );
 

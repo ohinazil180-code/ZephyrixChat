@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './env.ts';
 import http from 'node:http';
 import cookieParser from 'cookie-parser';
 import express from 'express';

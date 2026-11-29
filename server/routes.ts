@@ -2220,12 +2220,22 @@ export function registerApiRoutes(app: Express): void {
       const callType =
         body.callType === 'audio' || body.callType === 'video' || body.callType === 'group' ? body.callType : 'video';
 
-      const chat = await dbGet<{ id: string; type: string; zego_room_id: string | null }>(
-        `SELECT id, type, zego_room_id FROM chats WHERE id = ? AND deleted_at IS NULL`,
+      if (!getZegoCredentials()) {
+        sendApiError(res, 503, 'ZEGO_NOT_CONFIGURED', 'Calling is unavailable because ZEGOCLOUD is not configured on the server.');
+        return;
+      }
+
+      const chat = await dbGet<{ id: string; type: string }>(
+        `SELECT id, type FROM chats WHERE id = ? AND deleted_at IS NULL`,
         [chatId]
       );
       if (!chat) {
         sendApiError(res, 404, 'CHAT_NOT_FOUND', 'Conversation not found.');
+        return;
+      }
+
+      if ((chat.type !== 'direct' && chat.type !== 'group') || (callType === 'group' && chat.type !== 'group')) {
+        sendApiError(res, 400, 'CALL_NOT_SUPPORTED', 'Calls are only available in direct conversations and groups.');
         return;
       }
 
@@ -2236,7 +2246,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const callId = crypto.randomUUID();
-      const roomId = chat.zego_room_id || `call_${chatId.slice(0, 12)}`;
+      const roomId = `call_${callId.replace(/-/g, '')}`;
       const now = nowIso();
 
       await dbRun(

@@ -419,7 +419,7 @@ export function registerAuthRoutes(app: Express): void {
       const cleanId = parsed.data.identifier.trim().toLowerCase().replace(/^@/, '');
       try {
         const userRow = await dbGet<Record<string, unknown>>(
-          `SELECT * FROM users WHERE (email = ? OR username = ?) AND deleted_at IS NULL LIMIT 1`,
+          `SELECT * FROM users WHERE (LOWER(email) = ? OR username = ?) AND deleted_at IS NULL LIMIT 1`,
           [cleanId, cleanId]
         );
 
