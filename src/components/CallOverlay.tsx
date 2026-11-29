@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ZegoUIKitPrebuilt } from '@zegocloud/zego-uikit-prebuilt';
 import { Phone, PhoneIncoming, PhoneOff, Video, AlertCircle, X } from 'lucide-react';
-import { ZIM } from 'zego-zim-web';
 import { translations } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import type {
@@ -11,6 +9,8 @@ import type {
   UserProfile,
 } from '../types/zephyrix';
 import { Avatar } from './Avatar';
+
+type ZegoRoomClient = { destroy: () => void };
 
 interface CallOverlayProps {
   locale: Locale;
@@ -39,7 +39,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 }) => {
   const t = translations[locale];
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const zpRef = useRef<ZegoUIKitPrebuilt | null>(null);
+  const zpRef = useRef<ZegoRoomClient | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -50,15 +50,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     const startRoom = async () => {
       try {
-        const tokenResp = await apiFetch<{
-          appID: number;
-          token: string;
-          userID: string;
-          userName: string;
-        }>('/api/v1/zego/token', { method: 'POST' });
+        const [tokenResp, zegoSdk, zimSdk] = await Promise.all([
+          apiFetch<{
+            appID: number;
+            token: string;
+            userID: string;
+            userName: string;
+          }>('/api/v1/zego/token', { method: 'POST' }),
+          import('@zegocloud/zego-uikit-prebuilt'),
+          import('zego-zim-web'),
+        ]);
 
         if (cancelled || !containerRef.current) return;
 
+        const { ZegoUIKitPrebuilt } = zegoSdk;
         const kitToken = ZegoUIKitPrebuilt.generateKitTokenForProduction(
           tokenResp.appID,
           tokenResp.token,
@@ -69,7 +74,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
         const zp = ZegoUIKitPrebuilt.create(kitToken);
         zpRef.current = zp;
-        zp.addPlugins({ ZIM });
+        zp.addPlugins({ ZIM: zimSdk.ZIM });
 
         zp.joinRoom({
           container: containerRef.current,
