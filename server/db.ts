@@ -237,6 +237,18 @@ async function seedSuperAdminFromEnv(): Promise<void> {
   }
 }
 
+async function promoteFirstRegisteredUser(): Promise<void> {
+  const firstUser = await dbGet<{ id: string }>(
+    `SELECT id FROM users
+     WHERE deleted_at IS NULL AND id NOT LIKE 'bot_%'
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1`
+  );
+  if (firstUser) {
+    await dbRun(`UPDATE users SET is_admin = 1 WHERE id = ?`, [firstUser.id]);
+  }
+}
+
 async function initPostgres(databaseUrl: string): Promise<void> {
   if (pgPool) return;
 
@@ -457,6 +469,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
 
   await seedDefaultBot();
   await seedSuperAdminFromEnv();
+  await promoteFirstRegisteredUser();
   console.info('[postgres] Database pool initialized via DATABASE_URL');
 }
 
@@ -670,6 +683,7 @@ async function initSqlite(): Promise<void> {
 
   await seedDefaultBot();
   await seedSuperAdminFromEnv();
+  await promoteFirstRegisteredUser();
   console.info(`[sqlite] Database initialized at ${dbPathResolved}`);
 }
 

@@ -65,7 +65,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
   if (!resp.ok) {
     const errObj = (data?.error as { code?: string; message?: string }) || {};
-    throw new ApiError(resp.status, errObj.code || 'REQUEST_FAILED', errObj.message || 'Request failed');
+    const responseMessage = typeof data.message === 'string' ? data.message : '';
+    const plainText = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const message = errObj.message || responseMessage || plainText || `Request failed (HTTP ${resp.status}).`;
+    throw new ApiError(resp.status, errObj.code || 'REQUEST_FAILED', message);
   }
   return data as T;
 }
@@ -132,7 +135,11 @@ export async function uploadMediaFile(
       credentials: 'omit',
     });
     if (!uploadResponse.ok) {
-      throw new ApiError(uploadResponse.status, 'MEDIA_UPLOAD_FAILED', 'Unable to upload media file.');
+      throw new ApiError(
+        uploadResponse.status,
+        'MEDIA_UPLOAD_FAILED',
+        `Media storage rejected the upload (HTTP ${uploadResponse.status}). Check the bucket CORS and upload policy.`
+      );
     }
 
     const completed = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload-complete', {
