@@ -122,50 +122,59 @@ export async function uploadMediaFile(
     }),
   });
 
-  if (plan.uploadUrl && plan.fields && plan.storageKey) {
-    const uploadForm = new FormData();
-    for (const [name, value] of Object.entries(plan.fields)) {
-      uploadForm.append(name, value);
-    }
-    uploadForm.append('file', processed, processed.name || file.name || 'upload.bin');
+  const uploadViaServer = async () => {
+    const form = new FormData();
+    form.append('file', processed, processed.name || file.name || 'upload.bin');
+    if (options.durationMs) form.append('durationMs', String(options.durationMs));
+    if (options.kind) form.append('kind', options.kind);
 
-    const uploadResponse = await fetch(plan.uploadUrl, {
+    const res = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload', {
       method: 'POST',
-      body: uploadForm,
-      credentials: 'omit',
+      body: form,
     });
-    if (!uploadResponse.ok) {
-      throw new ApiError(
-        uploadResponse.status,
-        'MEDIA_UPLOAD_FAILED',
-        `Media storage rejected the upload (HTTP ${uploadResponse.status}). Check the bucket CORS and upload policy.`
-      );
-    }
 
-    const completed = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload-complete', {
-      method: 'POST',
-      body: JSON.stringify({ storageKey: plan.storageKey }),
-    });
     return {
-      ...completed.attachment,
-      url: apiUrl(completed.attachment.url),
+      ...res.attachment,
+      url: apiUrl(res.attachment.url),
     };
+  };
+
+  if (plan.uploadUrl && plan.fields && plan.storageKey) {
+    try {
+      const uploadForm = new FormData();
+      for (const [name, value] of Object.entries(plan.fields)) {
+        uploadForm.append(name, value);
+      }
+      uploadForm.append('file', processed, processed.name || file.name || 'upload.bin');
+
+      const uploadResponse = await fetch(plan.uploadUrl, {
+        method: 'POST',
+        body: uploadForm,
+        credentials: 'omit',
+      });
+      if (!uploadResponse.ok) {
+        throw new ApiError(
+          uploadResponse.status,
+          'MEDIA_UPLOAD_FAILED',
+          `Media storage rejected the upload (HTTP ${uploadResponse.status}).`
+        );
+      }
+
+      const completed = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload-complete', {
+        method: 'POST',
+        body: JSON.stringify({ storageKey: plan.storageKey }),
+      });
+      return {
+        ...completed.attachment,
+        url: apiUrl(completed.attachment.url),
+      };
+    } catch (error) {
+      console.warn('[upload] Direct storage upload failed; retrying through the authenticated server.', error);
+      return uploadViaServer();
+    }
   }
 
-  const form = new FormData();
-  form.append('file', processed, processed.name || file.name || 'upload.bin');
-  if (options.durationMs) form.append('durationMs', String(options.durationMs));
-  if (options.kind) form.append('kind', options.kind);
-
-  const res = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload', {
-    method: 'POST',
-    body: form,
-  });
-
-  return {
-    ...res.attachment,
-    url: apiUrl(res.attachment.url),
-  };
+  return uploadViaServer();
 }
 
 // Offline outbox queue (unsent message drafts only, never credentials)

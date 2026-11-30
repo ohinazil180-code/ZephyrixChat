@@ -211,7 +211,7 @@ async function hydrateMessages(rows: Record<string, unknown>[], viewerId?: strin
 async function getChatSummariesForUser(userId: string) {
   const chats = await dbAll<Record<string, unknown>>(
     `SELECT c.id, c.type, c.title, c.description, c.avatar_url, c.invite_code, c.zego_room_id, c.assigned_bot_id,
-            c.created_by, c.created_at,
+            c.is_verified, c.created_by, c.created_at,
             b.name AS assigned_bot_name, b.is_verified AS assigned_bot_verified,
             cm.role AS my_role, cm.pinned_at, cm.archived_at, cm.muted_until, cm.last_read_at
      FROM chats c
@@ -377,6 +377,7 @@ async function getChatSummariesForUser(userId: string) {
           ? 'Zephyrix AI Assistant'
           : null,
       isBotVerified: chat.assigned_bot_id ? Boolean(chat.assigned_bot_verified) : type === 'ai',
+      isVerified: Boolean(chat.is_verified),
     });
   }
 
@@ -2359,7 +2360,15 @@ export function registerApiRoutes(app: Express): void {
       }
     }
 
-    const endpoint = String(params.apiEndpoint || '').trim();
+    const usesOpenRouter = provider === 'openrouter';
+    const apiKey = usesOpenRouter ? process.env.OPENROUTER_API_KEY?.trim() : params.apiKey;
+    if (usesOpenRouter && !apiKey) {
+      return { error: 'OpenRouter is not configured. Add OPENROUTER_API_KEY to the server environment.' };
+    }
+
+    const endpoint = usesOpenRouter
+      ? 'https://openrouter.ai/api/v1/chat/completions'
+      : String(params.apiEndpoint || '').trim();
     if (!endpoint) {
       return { error: 'Custom endpoint URL is required for non-Gemini bots.' };
     }
@@ -2368,7 +2377,7 @@ export function registerApiRoutes(app: Express): void {
     }
 
     const requestBody =
-      provider === 'openai'
+      provider === 'openai' || usesOpenRouter
         ? {
             model,
             messages: [
@@ -2387,10 +2396,16 @@ export function registerApiRoutes(app: Express): void {
       const res = await fetch(endpoint, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
         headers: {
           'Content-Type': 'application/json',
-          ...(params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {}),
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          ...(usesOpenRouter
+            ? {
+                'HTTP-Referer': process.env.APP_URL || 'https://zephyrixchat.vercel.app',
+                'X-Title': 'Zephyrix Chat',
+              }
+            : {}),
         },
         body: JSON.stringify(requestBody),
       });
@@ -2414,6 +2429,96 @@ export function registerApiRoutes(app: Express): void {
       return { error: `Failed to reach custom AI endpoint: ${msg}` };
     }
   }
+
+  app.post(
+    '/api/v1/bots/:handle/chat/completions',
+    asyncRoute<AuthRequest>(async (req, res) => {
+      const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''))?.[1]?.trim();
+      const handle = String(req.params.handle || '').trim().toLowerCase();
+      if (!bearer || bearer.length > 160) {
+        sendApiError(res, 401, 'INVALID_API_KEY', 'A valid bot API key is required.');
+        return;
+      }
+
+      const keyHash = crypto.createHash('sha256').update(bearer).digest('hex');
+      const credential = await dbGet<{
+        id: string;
+        bot_id: string;
+        request_window: string | null;
+        request_count: number | string;
+      }>(
+        `SELECT k.id, k.bot_id, k.request_window, k.request_count
+         FROM bot_api_keys k
+         JOIN bots b ON b.id = k.bot_id
+         WHERE b.handle = ? AND k.key_hash = ? AND k.revoked_at IS NULL
+         LIMIT 1`,
+        [handle, keyHash]
+      );
+      if (!credential) {
+        sendApiError(res, 401, 'INVALID_API_KEY', 'A valid bot API key is required.');
+        return;
+      }
+
+      const bodySchema = z.object({
+        messages: z.array(z.object({
+          role: z.enum(['user', 'assistant']),
+          content: z.string().trim().min(1).max(4000),
+        })).min(1).max(20),
+      });
+      const parsed = bodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendApiError(res, 400, 'INVALID_INPUT', 'Send 1–20 user/assistant messages with up to 4,000 characters each.');
+        return;
+      }
+
+      const windowStart = String(Math.floor(Date.now() / 60_000));
+      await dbRun(
+        `UPDATE bot_api_keys
+         SET request_count = CASE WHEN request_window = ? THEN request_count + 1 ELSE 1 END,
+             request_window = ?, last_used_at = ?
+         WHERE id = ? AND revoked_at IS NULL`,
+        [windowStart, windowStart, nowIso(), credential.id]
+      );
+      const rateState = await dbGet<{ request_count: number | string }>(
+        `SELECT request_count FROM bot_api_keys WHERE id = ? AND revoked_at IS NULL`,
+        [credential.id]
+      );
+      if (!rateState || Number(rateState.request_count) > 30) {
+        res.setHeader('Retry-After', '60');
+        sendApiError(res, 429, 'RATE_LIMITED', 'This bot API key is limited to 30 requests per minute.');
+        return;
+      }
+
+      const bot = await dbGet<Record<string, unknown>>(`SELECT * FROM bots WHERE id = ?`, [credential.bot_id]);
+      if (!bot) {
+        sendApiError(res, 404, 'BOT_NOT_FOUND', 'Bot not found.');
+        return;
+      }
+      const prompt = parsed.data.messages
+        .map((message) => `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${message.content}`)
+        .join('\n');
+      const result = await generateBotCompletion({
+        provider: String(bot.provider || 'gemini'),
+        model: String(bot.model || 'gemini-4-hydrogen'),
+        prompt,
+        systemInstruction: String(bot.system_instruction || ''),
+        apiEndpoint: bot.api_endpoint ? String(bot.api_endpoint) : undefined,
+        apiKey: bot.api_key ? String(bot.api_key) : undefined,
+      });
+      if (result.error) {
+        sendApiError(res, 502, 'BOT_UPSTREAM_ERROR', result.error);
+        return;
+      }
+
+      res.json({
+        id: `chatcmpl_${crypto.randomBytes(12).toString('hex')}`,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: String(bot.model || 'gemini-4-hydrogen'),
+        choices: [{ index: 0, message: { role: 'assistant', content: result.reply || '' }, finish_reason: 'stop' }],
+      });
+    })
+  );
 
   async function triggerBotReply(
     chatId: string,
@@ -2718,8 +2823,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
       const chats = await dbAll<Record<string, unknown>>(
-        `SELECT c.id, c.type, c.title, c.description, c.invite_code, c.is_banned, c.ban_reason, c.created_at,
-                u.display_name AS owner_name
+  `SELECT c.id, c.type, c.title, c.description, c.invite_code, c.is_banned, c.is_verified, c.ban_reason, c.created_at,
+   u.display_name AS owner_name
          FROM chats c
          LEFT JOIN users u ON u.id = c.created_by
          WHERE c.type IN ('group', 'channel') AND c.deleted_at IS NULL
@@ -2767,6 +2872,77 @@ export function registerApiRoutes(app: Express): void {
         ]);
       }
 
+      await publishToChat(chatId, { type: 'chat:updated', chatId });
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/v1/admin/bots/models',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!req.authUser!.is_admin) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Administrator privileges required.');
+        return;
+      }
+      const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+      if (!apiKey) {
+        sendApiError(res, 503, 'OPENROUTER_NOT_CONFIGURED', 'OPENROUTER_API_KEY is not configured on the server.');
+        return;
+      }
+      try {
+        const response = await fetch(
+          'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Fv1%2Fchat%2Fcompletions&sort=most-popular&limit=200',
+          {
+            headers: { Authorization: `Bearer ${apiKey}` },
+            signal: AbortSignal.timeout(15000),
+          }
+        );
+        if (!response.ok) {
+          sendApiError(res, 502, 'OPENROUTER_MODELS_FAILED', `OpenRouter model catalog returned HTTP ${response.status}.`);
+          return;
+        }
+        const payload = (await response.json()) as { data?: Array<Record<string, unknown>> };
+        const models = (payload.data || [])
+          .filter((model) => typeof model.id === 'string')
+          .map((model) => ({
+            id: String(model.id),
+            name: String(model.name || model.id),
+            contextLength: Number(model.context_length || 0),
+          }));
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.json({ models });
+      } catch (error) {
+        console.error('[bot] OpenRouter model catalog error:', error instanceof Error ? error.message : 'unknown error');
+        sendApiError(res, 502, 'OPENROUTER_MODELS_FAILED', 'Unable to load OpenRouter models right now.');
+      }
+    })
+  );
+
+  app.patch(
+    '/api/v1/admin/chats/:id/verification',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!req.authUser!.is_admin) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Administrator privileges required.');
+        return;
+      }
+      const chatId = String(req.params.id);
+      const body = req.body as { isVerified?: boolean };
+      if (typeof body.isVerified !== 'boolean') {
+        sendApiError(res, 400, 'INVALID_INPUT', 'isVerified must be a boolean.');
+        return;
+      }
+      const chat = await dbGet<{ id: string; type: string; title: string }>(
+        `SELECT id, type, title FROM chats WHERE id = ? AND type IN ('group', 'channel') AND deleted_at IS NULL`,
+        [chatId]
+      );
+      if (!chat) {
+        sendApiError(res, 404, 'CHAT_NOT_FOUND', 'Group or channel not found.');
+        return;
+      }
+      await dbRun(`UPDATE chats SET is_verified = ? WHERE id = ?`, [body.isVerified ? 1 : 0, chatId]);
+      await recordAuditLog(req.authUser!.id, body.isVerified ? 'VERIFY_CHAT' : 'UNVERIFY_CHAT', chatId, chat.title);
       await publishToChat(chatId, { type: 'chat:updated', chatId });
       res.json({ ok: true });
     })
@@ -2948,8 +3124,7 @@ export function registerApiRoutes(app: Express): void {
         }
       });
 
-      const row = await dbGet<Record<string, unknown>>(`SELECT * FROM bots WHERE id = ?`, [botId]);
-      res.status(201).json({ bot: row });
+      res.status(201).json({ bot: { id: botId, name, handle, provider: body.provider || 'gemini' } });
     })
   );
 
@@ -3060,6 +3235,79 @@ export function registerApiRoutes(app: Express): void {
         await dbRun(`UPDATE bots SET ${updates.join(', ')} WHERE id = ?`, params);
       }
 
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/v1/admin/bots/:id/api-keys',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!req.authUser!.is_admin) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Administrator privileges required.');
+        return;
+      }
+      const keys = await dbAll<Record<string, unknown>>(
+        `SELECT id, name, key_prefix, created_at, last_used_at, revoked_at
+         FROM bot_api_keys WHERE bot_id = ? ORDER BY created_at DESC`,
+        [String(req.params.id)]
+      );
+      res.json({ keys });
+    })
+  );
+
+  app.post(
+    '/api/v1/admin/bots/:id/api-keys',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!req.authUser!.is_admin) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Administrator privileges required.');
+        return;
+      }
+      const bot = await dbGet<{ id: string; handle: string }>(
+        `SELECT id, handle FROM bots WHERE id = ?`,
+        [String(req.params.id)]
+      );
+      if (!bot) {
+        sendApiError(res, 404, 'BOT_NOT_FOUND', 'Bot not found.');
+        return;
+      }
+      const name = String((req.body as { name?: string })?.name || '').trim().slice(0, 80);
+      if (!name) {
+        sendApiError(res, 400, 'INVALID_INPUT', 'API key name is required.');
+        return;
+      }
+      const secret = `zx_bot_${crypto.randomBytes(32).toString('base64url')}`;
+      const keyId = crypto.randomUUID();
+      const createdAt = nowIso();
+      await dbRun(
+        `INSERT INTO bot_api_keys (id, bot_id, name, key_prefix, key_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [keyId, bot.id, name, secret.slice(0, 14), crypto.createHash('sha256').update(secret).digest('hex'), createdAt]
+      );
+      await recordAuditLog(req.authUser!.id, 'CREATE_BOT_API_KEY', bot.id, `Created API key “${name}” for @${bot.handle}`);
+      res.status(201).json({ key: { id: keyId, name, key_prefix: secret.slice(0, 14), created_at: createdAt }, secret });
+    })
+  );
+
+  app.delete(
+    '/api/v1/admin/bots/:id/api-keys/:keyId',
+    requireAuth,
+    asyncRoute<AuthRequest>(async (req, res) => {
+      if (!req.authUser!.is_admin) {
+        sendApiError(res, 403, 'FORBIDDEN', 'Administrator privileges required.');
+        return;
+      }
+      const result = await dbGet<{ id: string; name: string }>(
+        `SELECT id, name FROM bot_api_keys WHERE id = ? AND bot_id = ? AND revoked_at IS NULL`,
+        [String(req.params.keyId), String(req.params.id)]
+      );
+      if (!result) {
+        sendApiError(res, 404, 'API_KEY_NOT_FOUND', 'Active API key not found.');
+        return;
+      }
+      await dbRun(`UPDATE bot_api_keys SET revoked_at = ? WHERE id = ?`, [nowIso(), result.id]);
+      await recordAuditLog(req.authUser!.id, 'REVOKE_BOT_API_KEY', String(req.params.id), `Revoked API key “${result.name}”`);
       res.json({ ok: true });
     })
   );

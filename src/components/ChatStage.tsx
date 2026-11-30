@@ -901,6 +901,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 {chat.type === 'ai' && <BotBadge size="sm" isVerified={true} />}
                 {chat.type === 'direct' && chat.peer?.verified && <VerifiedBadge size="sm" />}
                 {chat.type === 'direct' && chat.peer?.developerBadge && <DeveloperBadge size="sm" />}
+                {(chat.type === 'group' || chat.type === 'channel') && chat.isVerified && <VerifiedBadge size="sm" />}
                 {chat.assignedBotName && (
                   <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-500 text-[10px] font-bold flex items-center gap-1">
                     <Bot className="w-3 h-3" />

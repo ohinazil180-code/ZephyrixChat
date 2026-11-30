@@ -318,6 +318,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
         zego_room_id TEXT UNIQUE,
         is_banned INTEGER NOT NULL DEFAULT 0,
         ban_reason TEXT NOT NULL DEFAULT '',
+        is_verified INTEGER NOT NULL DEFAULT 0,
         assigned_bot_id TEXT,
         created_by TEXT REFERENCES users(id),
         created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR}),
@@ -428,6 +429,20 @@ async function initPostgres(databaseUrl: string): Promise<void> {
         created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR})
       );
 
+      CREATE TABLE IF NOT EXISTS bot_api_keys (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        key_prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR}),
+        last_used_at TEXT,
+        revoked_at TEXT,
+        request_window TEXT,
+        request_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_api_keys_bot_id ON bot_api_keys(bot_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS audit_logs (
         id TEXT PRIMARY KEY,
         admin_id TEXT NOT NULL REFERENCES users(id),
@@ -456,6 +471,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS avatar_url TEXT;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS is_banned INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS ban_reason TEXT NOT NULL DEFAULT '';
+      ALTER TABLE chats ADD COLUMN IF NOT EXISTS is_verified INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS assigned_bot_id TEXT;
       ALTER TABLE attachments ADD COLUMN IF NOT EXISTS url TEXT NOT NULL DEFAULT '';
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
@@ -537,6 +553,7 @@ async function initSqlite(): Promise<void> {
       zego_room_id TEXT UNIQUE,
       is_banned INTEGER NOT NULL DEFAULT 0,
       ban_reason TEXT NOT NULL DEFAULT '',
+      is_verified INTEGER NOT NULL DEFAULT 0,
       assigned_bot_id TEXT,
       created_by TEXT REFERENCES users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -646,6 +663,20 @@ async function initSqlite(): Promise<void> {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS bot_api_keys (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_used_at TEXT,
+      revoked_at TEXT,
+      request_window TEXT,
+      request_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_api_keys_bot_id ON bot_api_keys(bot_id, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
       admin_id TEXT NOT NULL REFERENCES users(id),
@@ -675,6 +706,7 @@ async function initSqlite(): Promise<void> {
   ensureSqliteColumn(database, 'chats', 'avatar_url', 'TEXT');
   ensureSqliteColumn(database, 'chats', 'is_banned', 'INTEGER NOT NULL DEFAULT 0');
   ensureSqliteColumn(database, 'chats', 'ban_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureSqliteColumn(database, 'chats', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
   ensureSqliteColumn(database, 'chats', 'assigned_bot_id', 'TEXT');
   ensureSqliteColumn(database, 'attachments', 'url', "TEXT NOT NULL DEFAULT ''");
 

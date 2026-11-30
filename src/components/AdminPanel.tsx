@@ -4,9 +4,12 @@ import {
   Bot,
   Check,
   Clock,
+  Copy,
   Edit2,
   FileText,
+  KeyRound,
   Plus,
+  RefreshCw,
   Shield,
   ShieldAlert,
   Sparkles,
@@ -49,9 +52,25 @@ interface AdminChat {
   title: string;
   description: string;
   is_banned: number;
+  is_verified: number;
   ban_reason: string;
   owner_name: string;
   assigned_bot_id?: string | null;
+}
+
+interface BotApiKey {
+  id: string;
+  name: string;
+  key_prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+interface OpenRouterModel {
+  id: string;
+  name: string;
+  contextLength: number;
 }
 
 interface AuditLogEntry {
@@ -87,8 +106,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [botName, setBotName] = useState('');
   const [botHandle, setBotHandle] = useState('');
   const [botDescription, setBotDescription] = useState('');
-  const [botProvider, setBotProvider] = useState<'gemini' | 'custom' | 'openai'>('gemini');
+  const [botProvider, setBotProvider] = useState<'gemini' | 'custom' | 'openai' | 'openrouter'>('gemini');
   const [botModel, setBotModel] = useState('gemini-4-hydrogen');
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterModel[]>([]);
+  const [loadingOpenRouterModels, setLoadingOpenRouterModels] = useState(false);
+  const [apiKeyManagerBot, setApiKeyManagerBot] = useState<BotConfig | null>(null);
+  const [botApiKeys, setBotApiKeys] = useState<BotApiKey[]>([]);
+  const [botApiKeyName, setBotApiKeyName] = useState('');
+  const [newlyCreatedBotApiKey, setNewlyCreatedBotApiKey] = useState<string | null>(null);
+  const [loadingBotApiKeys, setLoadingBotApiKeys] = useState(false);
   const [botEndpoint, setBotEndpoint] = useState('');
   const [botApiKey, setBotApiKey] = useState('');
   const [botSystemInstruction, setBotSystemInstruction] = useState('You are Zephyrix AI, an elite intelligent assistant supporting multimodal text, voice, and file analysis.');
@@ -204,6 +230,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  const handleToggleChatVerification = async (chat: AdminChat) => {
+    const isVerified = chat.is_verified !== 1;
+    try {
+      await apiFetch(`/api/v1/admin/chats/${chat.id}/verification`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isVerified }),
+      });
+      setFeedback(`${chat.type === 'channel' ? 'Channel' : 'Group'} verification updated.`);
+      await fetchAdminData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to update verification');
+    }
+  };
+
   const handleToggleChatBan = async (chatId: string, currentBanned: number) => {
     const nextBanned = currentBanned === 0;
     const defaultReason = nextBanned ? 'Copyright or safety violation' : '';
@@ -230,6 +270,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   // Bot Manager & Prompt Editor Handlers
+  const loadOpenRouterModels = async (refresh = false) => {
+    if (loadingOpenRouterModels || (!refresh && openRouterModels.length > 0)) return;
+    setLoadingOpenRouterModels(true);
+    try {
+      const result = await apiFetch<{ models: OpenRouterModel[] }>('/api/v1/admin/bots/models');
+      setOpenRouterModels(result.models);
+      setBotModel((currentModel) =>
+        result.models.some((model) => model.id === currentModel) ? currentModel : result.models[0]?.id || currentModel
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to load OpenRouter models');
+    } finally {
+      setLoadingOpenRouterModels(false);
+    }
+  };
+
   const handleOpenCreateBot = () => {
     setEditingBot(null);
     setBotName('');
@@ -259,6 +315,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setBotIsVerified(Boolean(b.is_verified));
     setBotAssignedChatId(b.assigned_chat_id || '');
     setTestResponse(null);
+    if (b.provider === 'openrouter') void loadOpenRouterModels();
     setShowBotModal(true);
   };
 
@@ -276,8 +333,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             description: botDescription.trim(),
             provider: botProvider,
             model: botModel.trim(),
-            api_endpoint: botEndpoint.trim(),
-            api_key: botApiKey.trim() || undefined,
+            api_endpoint: botProvider === 'openrouter' ? '' : botEndpoint.trim(),
+            api_key: botProvider === 'openrouter' ? '' : botApiKey.trim() || undefined,
             system_instruction: botSystemInstruction.trim(),
             is_verified: botIsVerified,
             assigned_chat_id: botAssignedChatId || null,
@@ -293,8 +350,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             description: botDescription.trim(),
             provider: botProvider,
             model: botModel.trim(),
-            api_endpoint: botEndpoint.trim(),
-            api_key: botApiKey.trim(),
+            api_endpoint: botProvider === 'openrouter' ? '' : botEndpoint.trim(),
+            api_key: botProvider === 'openrouter' ? '' : botApiKey.trim(),
             system_instruction: botSystemInstruction.trim(),
             is_verified: botIsVerified,
             assigned_chat_id: botAssignedChatId || undefined,
@@ -363,6 +420,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await fetchAdminData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to reassign bot');
+    }
+  };
+
+  const handleOpenBotApiKeys = async (bot: BotConfig) => {
+    setApiKeyManagerBot(bot);
+    setBotApiKeys([]);
+    setNewlyCreatedBotApiKey(null);
+    setBotApiKeyName('');
+    setLoadingBotApiKeys(true);
+    try {
+      const result = await apiFetch<{ keys: BotApiKey[] }>(`/api/v1/admin/bots/${bot.id}/api-keys`);
+      setBotApiKeys(result.keys);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load bot API keys');
+    } finally {
+      setLoadingBotApiKeys(false);
+    }
+  };
+
+  const handleCreateBotApiKey = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!apiKeyManagerBot || !botApiKeyName.trim()) return;
+    try {
+      const result = await apiFetch<{ key: BotApiKey; secret: string }>(
+        `/api/v1/admin/bots/${apiKeyManagerBot.id}/api-keys`,
+        { method: 'POST', body: JSON.stringify({ name: botApiKeyName.trim() }) }
+      );
+      setBotApiKeys((keys) => [result.key, ...keys]);
+      setNewlyCreatedBotApiKey(result.secret);
+      setBotApiKeyName('');
+      setFeedback('Bot API key created. Copy it now; it will only be shown once.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create bot API key');
+    }
+  };
+
+  const handleRevokeBotApiKey = async (key: BotApiKey) => {
+    if (!apiKeyManagerBot) return;
+    try {
+      await apiFetch(`/api/v1/admin/bots/${apiKeyManagerBot.id}/api-keys/${key.id}`, { method: 'DELETE' });
+      setBotApiKeys((keys) => keys.map((current) => current.id === key.id ? { ...current, revoked_at: new Date().toISOString() } : current));
+      setFeedback(`API key “${key.name}” revoked.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to revoke bot API key');
     }
   };
 
@@ -616,7 +717,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <span>AI Bot Manager & Visual Prompt Studio</span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Configure custom AI models (Gemini, Llama, custom endpoints), system instructions, and channel assignments.
+                      Configure Gemini, OpenRouter’s live model catalog, custom endpoints, system instructions, and channel assignments.
                     </p>
                   </div>
                   <button
@@ -685,6 +786,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                         <button
                           type="button"
+                          onClick={() => void handleOpenBotApiKeys(b)}
+                          className="min-h-[34px] px-3 rounded-xl text-xs font-semibold border border-violet-500/30 text-violet-500 hover:bg-violet-500/10 flex items-center gap-1.5"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>API Keys</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleOpenEditBot(b)}
                           className="min-h-[34px] px-3 rounded-xl text-xs font-semibold border border-slate-200 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/5 flex items-center gap-1.5"
                         >
@@ -718,14 +827,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   chats.map((c) => (
                     <div
                       key={c.id}
-                      className="p-4 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] flex items-center justify-between gap-4"
+                      className="p-4 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-bold text-sm truncate">{c.title}</span>
                           <span className="uppercase text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-400">
                             {c.type}
                           </span>
+                          {c.is_verified === 1 && <VerifiedBadge size="sm" />}
                           {c.is_banned === 1 && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-500">
                               Banned
@@ -737,17 +847,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleChatBan(c.id, c.is_banned)}
-                        className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold border shrink-0 ${
-                          c.is_banned === 1
-                            ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
-                            : 'bg-rose-500/10 text-rose-500 border-rose-500/30'
-                        }`}
-                      >
-                        {c.is_banned === 1 ? 'Unban Channel' : 'Ban Channel'}
-                      </button>
+                      <div className="flex gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleChatVerification(c)}
+                          className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold border flex items-center gap-1.5 ${
+                            c.is_verified === 1
+                              ? 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30'
+                              : 'border-slate-200 dark:border-white/15 text-slate-400'
+                          }`}
+                        >
+                          <VerifiedBadge size="sm" />
+                          <span>{c.is_verified === 1 ? 'Unverify' : 'Verify'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleChatBan(c.id, c.is_banned)}
+                          className={`min-h-[36px] px-4 rounded-xl text-xs font-semibold border shrink-0 ${
+                            c.is_banned === 1
+                              ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                              : 'bg-rose-500/10 text-rose-500 border-rose-500/30'
+                          }`}
+                        >
+                          {c.is_banned === 1 ? 'Unban' : 'Ban'}
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}
@@ -851,50 +975,87 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <span className="text-xs font-semibold text-slate-400">AI Provider / Engine</span>
                   <select
                     value={botProvider}
-                    onChange={(e) => setBotProvider(e.target.value as any)}
+                    onChange={(e) => {
+                      const provider = e.target.value as 'gemini' | 'custom' | 'openai' | 'openrouter';
+                      setBotProvider(provider);
+                      if (provider === 'openrouter') void loadOpenRouterModels();
+                    }}
                     className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B101B] text-xs border border-slate-200 dark:border-white/10"
                   >
                     <option value="gemini">Google Gemini SDK (Hydrogen / Flash)</option>
                     <option value="custom">Custom REST Endpoint</option>
-                    <option value="openai">OpenAI Compatible (GPT / Llama)</option>
+                    <option value="openai">OpenAI Compatible</option>
+                    <option value="openrouter">OpenRouter (model catalog)</option>
                   </select>
                 </label>
                 <label className="block space-y-1">
                   <span className="text-xs font-semibold text-slate-400">Model Name</span>
-                  <input
-                    type="text"
-                    required
-                    value={botModel}
-                    onChange={(e) => setBotModel(e.target.value)}
-                    placeholder="e.g. gemini-4-hydrogen"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B101B] text-xs font-mono-tabular border border-slate-200 dark:border-white/10"
-                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      list={botProvider === 'openrouter' ? 'openrouter-model-list' : undefined}
+                      value={botModel}
+                      onChange={(e) => setBotModel(e.target.value)}
+                      placeholder={botProvider === 'openrouter' ? 'Search or enter a model ID' : 'e.g. model-name'}
+                      className="min-w-0 flex-1 px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B101B] text-xs font-mono-tabular border border-slate-200 dark:border-white/10"
+                    />
+                    {botProvider === 'openrouter' && (
+                      <button
+                        type="button"
+                        onClick={() => void loadOpenRouterModels(true)}
+                        disabled={loadingOpenRouterModels}
+                        aria-label="Refresh OpenRouter model list"
+                        className="min-h-10 min-w-10 rounded-xl border border-slate-200 dark:border-white/10 flex items-center justify-center disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${loadingOpenRouterModels ? 'animate-spin' : ''}`} />
+                      </button>
+                    )}
+                  </div>
+                  {botProvider === 'openrouter' && (
+                    <>
+                      <datalist id="openrouter-model-list">
+                        {openRouterModels.map((model) => (
+                          <option key={model.id} value={model.id} label={`${model.name} · ${model.contextLength.toLocaleString()} tokens`} />
+                        ))}
+                      </datalist>
+                      <span className="block text-[10px] text-slate-500" aria-live="polite">
+                        {loadingOpenRouterModels ? 'Loading available models…' : `${openRouterModels.length} models loaded. You can also enter any OpenRouter model ID.`}
+                      </span>
+                    </>
+                  )}
                 </label>
               </div>
 
-              {botProvider !== 'gemini' && (
+              {botProvider !== 'gemini' && botProvider !== 'openrouter' && (
                 <>
                   <label className="block space-y-1">
                     <span className="text-xs font-semibold text-slate-400">API Endpoint URL</span>
                     <input
                       type="url"
+                      required
                       value={botEndpoint}
                       onChange={(e) => setBotEndpoint(e.target.value)}
-                      placeholder="https://api.yourcustomendpoint.com/v1/chat"
+                      placeholder="https://api.example.com/v1/chat/completions"
                       className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B101B] text-xs font-mono-tabular border border-slate-200 dark:border-white/10"
                     />
                   </label>
                   <label className="block space-y-1">
-                    <span className="text-xs font-semibold text-slate-400">API Key / Token (optional)</span>
+                    <span className="text-xs font-semibold text-slate-400">Provider API Key</span>
                     <input
                       type="password"
                       value={botApiKey}
                       onChange={(e) => setBotApiKey(e.target.value)}
-                      placeholder="Bearer token or API Key"
+                      placeholder="Stored securely on the server"
                       className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0B101B] text-xs font-mono-tabular border border-slate-200 dark:border-white/10"
                     />
                   </label>
                 </>
+              )}
+              {botProvider === 'openrouter' && (
+                <p className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-xs text-slate-500">
+                  OpenRouter uses the server-side OPENROUTER_API_KEY. The key is never sent to the browser; choose a model from the live catalog above.
+                </p>
               )}
 
               {/* Visual Prompt Editor Section */}
@@ -989,6 +1150,67 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {apiKeyManagerBot && (
+        <div className="fixed inset-0 z-60 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bot-api-keys-title"
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#162035] p-6 space-y-5 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 id="bot-api-keys-title" className="font-display text-base font-bold flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-violet-500" />
+                  <span>API access · @{apiKeyManagerBot.handle}</span>
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">Create and revoke credentials for this bot&apos;s OpenAI-compatible API.</p>
+              </div>
+              <button type="button" aria-label="Close API key manager" onClick={() => setApiKeyManagerBot(null)} className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-white/10">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {newlyCreatedBotApiKey && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2">
+                <p className="text-xs font-semibold text-emerald-600">Copy this key now. It is only shown once.</p>
+                <div className="flex gap-2">
+                  <code className="min-w-0 flex-1 break-all rounded-lg bg-slate-100 dark:bg-[#0B101B] p-2 text-xs">{newlyCreatedBotApiKey}</code>
+                  <button type="button" aria-label="Copy newly created API key" onClick={() => void navigator.clipboard.writeText(newlyCreatedBotApiKey)} className="min-h-10 min-w-10 rounded-lg border border-slate-200 dark:border-white/10 flex items-center justify-center">
+                    <Copy className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleCreateBotApiKey} className="flex flex-col sm:flex-row gap-2">
+              <label className="sr-only" htmlFor="bot-api-key-name">API key name</label>
+              <input id="bot-api-key-name" required maxLength={80} value={botApiKeyName} onChange={(event) => setBotApiKeyName(event.target.value)} placeholder="Key name, e.g. Production app" className="min-h-10 flex-1 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-[#0B101B] px-3 text-sm" />
+              <button type="submit" className="min-h-10 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-500">Create API key</button>
+            </form>
+
+            <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0B101B] p-3 space-y-2">
+              <p className="text-xs font-semibold">OpenAI-compatible endpoint</p>
+              <pre className="overflow-x-auto whitespace-pre-wrap break-all text-[11px] text-slate-500"><code>{`POST /api/v1/bots/${apiKeyManagerBot.handle}/chat/completions\nAuthorization: Bearer YOUR_BOT_API_KEY\nContent-Type: application/json\n\n{"messages":[{"role":"user","content":"Hello"}]}`}</code></pre>
+              <p className="text-[10px] text-slate-500">Limit: 30 requests per minute per key. Only the key hash is stored; revoke a key immediately if it is exposed.</p>
+            </div>
+
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold">Issued keys</h4>
+              {loadingBotApiKeys ? <p className="text-xs text-slate-500">Loading keys…</p> : botApiKeys.length === 0 ? <p className="text-xs text-slate-500">No API keys have been created.</p> : botApiKeys.map((key) => (
+                <div key={key.id} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/10 p-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold">{key.name} <span className="font-mono text-slate-500">{key.key_prefix}…</span></p>
+                    <p className="text-[10px] text-slate-500">Created {new Date(key.created_at).toLocaleString()} · {key.last_used_at ? `Last used ${new Date(key.last_used_at).toLocaleString()}` : 'Not used yet'}</p>
+                  </div>
+                  {key.revoked_at ? <span className="text-xs text-rose-500">Revoked</span> : <button type="button" onClick={() => void handleRevokeBotApiKey(key)} className="min-h-9 rounded-lg border border-rose-500/30 px-3 text-xs font-semibold text-rose-500">Revoke</button>}
+                </div>
+              ))}
+            </div>
+          </section>
         </div>
       )}
 
