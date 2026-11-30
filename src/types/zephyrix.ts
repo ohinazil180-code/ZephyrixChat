@@ -130,6 +130,7 @@ export interface ChatSummary {
   assignedBotId?: string | null;
   assignedBotName?: string | null;
   isBotVerified?: boolean;
+  isVerified?: boolean;
 }
 
 export interface BotConfig {
@@ -138,7 +139,7 @@ export interface BotConfig {
   handle: string;
   avatar_url?: string | null;
   description: string;
-  provider: 'gemini' | 'custom' | 'openai';
+  provider: 'gemini' | 'custom' | 'openai' | 'openrouter';
   model: string;
   api_endpoint: string;
   api_key?: string;

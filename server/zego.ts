@@ -4,7 +4,7 @@ export function getZegoCredentials(): { appId: number; serverSecret: string } | 
   const appIdRaw = (process.env.ZEGO_APP_ID || '').trim();
   const serverSecret = (process.env.ZEGO_SERVER_SECRET || '').trim();
   const appId = Number(appIdRaw);
-  if (!appIdRaw || !Number.isInteger(appId) || appId <= 0 || serverSecret.length !== 32) {
+  if (!/^\d+$/.test(appIdRaw) || !Number.isSafeInteger(appId) || appId <= 0 || serverSecret.length !== 32) {
     return null;
   }
   return { appId, serverSecret };

@@ -1,6 +1,7 @@
 import type { MessageAttachment, OfflineDraftItem, SystemConfig } from '../types/zephyrix';
 
-const API_BASE = ((import.meta.env.VITE_API_URL as string | undefined) || '').trim().replace(/\/$/, '');
+const API_ORIGIN = ((import.meta.env.VITE_API_URL as string | undefined) || '').trim().replace(/\/$/, '');
+const API_BASE = API_ORIGIN;
 
 export function apiUrl(path: string): string {
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
@@ -18,7 +19,8 @@ export function getInMemoryToken(): string | null {
 }
 
 export function wsUrl(path: string): string {
-  const base = API_BASE || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
+  const browserOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  const base = API_ORIGIN || browserOrigin;
   const parsed = new URL(path, base);
   parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
   if (inMemoryToken && !parsed.searchParams.has('token')) {
@@ -63,7 +65,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
   if (!resp.ok) {
     const errObj = (data?.error as { code?: string; message?: string }) || {};
-    throw new ApiError(resp.status, errObj.code || 'REQUEST_FAILED', errObj.message || 'Request failed');
+    const responseMessage = typeof data.message === 'string' ? data.message : '';
+    const plainText = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const message = errObj.message || responseMessage || plainText || `Request failed (HTTP ${resp.status}).`;
+    throw new ApiError(resp.status, errObj.code || 'REQUEST_FAILED', message);
   }
   return data as T;
 }
@@ -102,24 +107,74 @@ export async function uploadMediaFile(
   options: { durationMs?: number; kind?: 'voice' } = {}
 ): Promise<MessageAttachment> {
   const processed = await compressImageIfNeeded(file);
-  const form = new FormData();
-  form.append('file', processed, processed.name || 'upload.bin');
-  if (options.durationMs) {
-    form.append('durationMs', String(options.durationMs));
-  }
-  if (options.kind) {
-    form.append('kind', options.kind);
-  }
-
-  const res = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload', {
+  const plan = await apiFetch<{
+    uploadUrl: string | null;
+    fields?: Record<string, string>;
+    storageKey?: string;
+  }>('/api/v1/media/upload-url', {
     method: 'POST',
-    body: form,
+    body: JSON.stringify({
+      originalName: processed.name || file.name || 'upload.bin',
+      mimeType: processed.type || file.type || 'application/octet-stream',
+      sizeBytes: processed.size,
+      durationMs: options.durationMs || 0,
+      kind: options.kind,
+    }),
   });
 
-  return {
-    ...res.attachment,
-    url: apiUrl(res.attachment.url),
+  const uploadViaServer = async () => {
+    const form = new FormData();
+    form.append('file', processed, processed.name || file.name || 'upload.bin');
+    if (options.durationMs) form.append('durationMs', String(options.durationMs));
+    if (options.kind) form.append('kind', options.kind);
+
+    const res = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload', {
+      method: 'POST',
+      body: form,
+    });
+
+    return {
+      ...res.attachment,
+      url: apiUrl(res.attachment.url),
+    };
   };
+
+  if (plan.uploadUrl && plan.fields && plan.storageKey) {
+    try {
+      const uploadForm = new FormData();
+      for (const [name, value] of Object.entries(plan.fields)) {
+        uploadForm.append(name, value);
+      }
+      uploadForm.append('file', processed, processed.name || file.name || 'upload.bin');
+
+      const uploadResponse = await fetch(plan.uploadUrl, {
+        method: 'POST',
+        body: uploadForm,
+        credentials: 'omit',
+      });
+      if (!uploadResponse.ok) {
+        throw new ApiError(
+          uploadResponse.status,
+          'MEDIA_UPLOAD_FAILED',
+          `Media storage rejected the upload (HTTP ${uploadResponse.status}).`
+        );
+      }
+
+      const completed = await apiFetch<{ attachment: MessageAttachment }>('/api/v1/media/upload-complete', {
+        method: 'POST',
+        body: JSON.stringify({ storageKey: plan.storageKey }),
+      });
+      return {
+        ...completed.attachment,
+        url: apiUrl(completed.attachment.url),
+      };
+    } catch (error) {
+      console.warn('[upload] Direct storage upload failed; retrying through the authenticated server.', error);
+      return uploadViaServer();
+    }
+  }
+
+  return uploadViaServer();
 }
 
 // Offline outbox queue (unsent message drafts only, never credentials)

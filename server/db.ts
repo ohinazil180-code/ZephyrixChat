@@ -161,7 +161,7 @@ async function seedSuperAdminFromEnv(): Promise<void> {
     }
 
     const existingAdmin = await dbGet<{ id: string; is_admin: number; password_hash: string }>(
-      `SELECT id, is_admin, password_hash FROM users WHERE email = ? AND deleted_at IS NULL LIMIT 1`,
+      `SELECT id, is_admin, password_hash FROM users WHERE LOWER(email) = ? AND deleted_at IS NULL LIMIT 1`,
       [adminEmail]
     );
 
@@ -237,6 +237,18 @@ async function seedSuperAdminFromEnv(): Promise<void> {
   }
 }
 
+async function promoteFirstRegisteredUser(): Promise<void> {
+  const firstUser = await dbGet<{ id: string }>(
+    `SELECT id FROM users
+     WHERE deleted_at IS NULL AND id NOT LIKE 'bot_%'
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1`
+  );
+  if (firstUser) {
+    await dbRun(`UPDATE users SET is_admin = 1 WHERE id = ?`, [firstUser.id]);
+  }
+}
+
 async function initPostgres(databaseUrl: string): Promise<void> {
   if (pgPool) return;
 
@@ -244,7 +256,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
   const pool = new Pool({
     connectionString: pgConfig.connectionString,
     ssl: pgConfig.ssl,
-    max: 10,
+    max: process.env.VERCEL === '1' ? 2 : 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 15_000,
   });
@@ -306,6 +318,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
         zego_room_id TEXT UNIQUE,
         is_banned INTEGER NOT NULL DEFAULT 0,
         ban_reason TEXT NOT NULL DEFAULT '',
+        is_verified INTEGER NOT NULL DEFAULT 0,
         assigned_bot_id TEXT,
         created_by TEXT REFERENCES users(id),
         created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR}),
@@ -416,6 +429,20 @@ async function initPostgres(databaseUrl: string): Promise<void> {
         created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR})
       );
 
+      CREATE TABLE IF NOT EXISTS bot_api_keys (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        key_prefix TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (${PG_UTC_ISO_EXPR}),
+        last_used_at TEXT,
+        revoked_at TEXT,
+        request_window TEXT,
+        request_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_api_keys_bot_id ON bot_api_keys(bot_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS audit_logs (
         id TEXT PRIMARY KEY,
         admin_id TEXT NOT NULL REFERENCES users(id),
@@ -444,6 +471,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS avatar_url TEXT;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS is_banned INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS ban_reason TEXT NOT NULL DEFAULT '';
+      ALTER TABLE chats ADD COLUMN IF NOT EXISTS is_verified INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE chats ADD COLUMN IF NOT EXISTS assigned_bot_id TEXT;
       ALTER TABLE attachments ADD COLUMN IF NOT EXISTS url TEXT NOT NULL DEFAULT '';
       ALTER TABLE messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
@@ -457,6 +485,7 @@ async function initPostgres(databaseUrl: string): Promise<void> {
 
   await seedDefaultBot();
   await seedSuperAdminFromEnv();
+  await promoteFirstRegisteredUser();
   console.info('[postgres] Database pool initialized via DATABASE_URL');
 }
 
@@ -524,6 +553,7 @@ async function initSqlite(): Promise<void> {
       zego_room_id TEXT UNIQUE,
       is_banned INTEGER NOT NULL DEFAULT 0,
       ban_reason TEXT NOT NULL DEFAULT '',
+      is_verified INTEGER NOT NULL DEFAULT 0,
       assigned_bot_id TEXT,
       created_by TEXT REFERENCES users(id),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -633,6 +663,20 @@ async function initSqlite(): Promise<void> {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS bot_api_keys (
+      id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_used_at TEXT,
+      revoked_at TEXT,
+      request_window TEXT,
+      request_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_api_keys_bot_id ON bot_api_keys(bot_id, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
       admin_id TEXT NOT NULL REFERENCES users(id),
@@ -662,6 +706,7 @@ async function initSqlite(): Promise<void> {
   ensureSqliteColumn(database, 'chats', 'avatar_url', 'TEXT');
   ensureSqliteColumn(database, 'chats', 'is_banned', 'INTEGER NOT NULL DEFAULT 0');
   ensureSqliteColumn(database, 'chats', 'ban_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureSqliteColumn(database, 'chats', 'is_verified', 'INTEGER NOT NULL DEFAULT 0');
   ensureSqliteColumn(database, 'chats', 'assigned_bot_id', 'TEXT');
   ensureSqliteColumn(database, 'attachments', 'url', "TEXT NOT NULL DEFAULT ''");
 
@@ -670,6 +715,7 @@ async function initSqlite(): Promise<void> {
 
   await seedDefaultBot();
   await seedSuperAdminFromEnv();
+  await promoteFirstRegisteredUser();
   console.info(`[sqlite] Database initialized at ${dbPathResolved}`);
 }
 
@@ -677,9 +723,14 @@ export async function initDatabase(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl) {
     await initPostgres(databaseUrl);
-  } else {
-    await initSqlite();
+    return;
   }
+
+  if (process.env.VERCEL_ENV === 'production' || process.env.VERCEL_ENV === 'preview') {
+    throw new Error('DATABASE_URL is required for Vercel production and preview deployments.');
+  }
+
+  await initSqlite();
 }
 
 function getSqliteDb(): DatabaseSync {

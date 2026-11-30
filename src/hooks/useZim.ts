@@ -1,15 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  ZIM,
-  ZIMConnectionState,
-  ZIMConversationType,
-  ZIMMessagePriority,
-  ZIMMessageReceiptStatus,
-  ZIMMessageType,
-  ZIMUserOnlineStatus,
-  type ZIMAudioMessage,
-  type ZIMCommandMessage,
-  type ZIMCustomMessage,
+import type {
+  ZIM as ZIMInstance,
+  ZIMAudioMessage,
+  ZIMCommandMessage,
+  ZIMCustomMessage,
 } from 'zego-zim-web';
 import { apiFetch } from '../lib/api';
 import type { ChatMessage, UserProfile } from '../types/zephyrix';
@@ -38,7 +32,8 @@ export function useZim(
   callbacks: UseZimCallbacks
 ) {
   const [status, setStatus] = useState<ZimStatus>(zegoConfigured ? 'disconnected' : 'unconfigured');
-  const zimRef = useRef<ZIM | null>(null);
+  const zimRef = useRef<ZIMInstance | null>(null);
+  const zimSdkRef = useRef<typeof import('zego-zim-web') | null>(null);
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
 
@@ -49,15 +44,19 @@ export function useZim(
     }
 
     let cancelled = false;
-    let instance: ZIM | null = null;
+    let instance: ZIMInstance | null = null;
 
     const connectZim = async () => {
       setStatus('connecting');
       try {
-        const tokenResp = await apiFetch<ZimTokenResponse>('/api/v1/zego/token', { method: 'POST' });
+        const [tokenResp, zimSdk] = await Promise.all([
+          apiFetch<ZimTokenResponse>('/api/v1/zego/token', { method: 'POST' }),
+          import('zego-zim-web'),
+        ]);
         if (cancelled) return;
 
-        instance = ZIM.getInstance() || ZIM.create({ appID: tokenResp.appID });
+        zimSdkRef.current = zimSdk;
+        instance = zimSdk.ZIM.getInstance() || zimSdk.ZIM.create({ appID: tokenResp.appID });
         if (!instance) {
           setStatus('unconfigured');
           return;
@@ -65,8 +64,8 @@ export function useZim(
         zimRef.current = instance;
 
         instance.on('connectionStateChanged', (_zim, data) => {
-          if (data.state === ZIMConnectionState.Connected) setStatus('connected');
-          else if (data.state === ZIMConnectionState.Connecting || data.state === ZIMConnectionState.Reconnecting) {
+          if (data.state === zimSdk.ZIMConnectionState.Connected) setStatus('connected');
+          else if (data.state === zimSdk.ZIMConnectionState.Connecting || data.state === zimSdk.ZIMConnectionState.Reconnecting) {
             setStatus('connecting');
           } else {
             setStatus('disconnected');
@@ -85,7 +84,7 @@ export function useZim(
         instance.on('peerMessageReceived', (_zim, { messageList, fromConversationID }) => {
           const decoder = new TextDecoder();
           for (const rawMsg of messageList) {
-            if (rawMsg.type === ZIMMessageType.Command) {
+            if (rawMsg.type === zimSdk.ZIMMessageType.Command) {
               try {
                 const cmd = rawMsg as ZIMCommandMessage;
                 const parsed = JSON.parse(decoder.decode(cmd.message)) as {
@@ -103,7 +102,7 @@ export function useZim(
               } catch {
                 // ignore malformed command
               }
-            } else if (rawMsg.type === ZIMMessageType.Custom) {
+            } else if (rawMsg.type === zimSdk.ZIMMessageType.Custom) {
               try {
                 const custom = rawMsg as ZIMCustomMessage;
                 if (custom.subType === 1) {
@@ -113,7 +112,7 @@ export function useZim(
               } catch {
                 // ignore malformed custom payload
               }
-            } else if (rawMsg.type === ZIMMessageType.Audio) {
+            } else if (rawMsg.type === zimSdk.ZIMMessageType.Audio) {
               const audio = rawMsg as ZIMAudioMessage;
               try {
                 const meta = audio.extendedData
@@ -156,7 +155,7 @@ export function useZim(
 
         instance.on('messageReceiptChanged', (_zim, { infos }) => {
           for (const info of infos) {
-            if (info.conversationType === ZIMConversationType.Peer && info.status === ZIMMessageReceiptStatus.Done) {
+            if (info.conversationType === zimSdk.ZIMConversationType.Peer && info.status === zimSdk.ZIMMessageReceiptStatus.Done) {
               callbacksRef.current.onPeerReadReceipt(info.conversationID);
             }
           }
@@ -164,7 +163,7 @@ export function useZim(
 
         instance.on('conversationMessageReceiptChanged', (_zim, { infos }) => {
           for (const info of infos) {
-            if (info.conversationType === ZIMConversationType.Peer) {
+            if (info.conversationType === zimSdk.ZIMConversationType.Peer) {
               callbacksRef.current.onPeerReadReceipt(info.conversationID);
             }
           }
@@ -172,7 +171,7 @@ export function useZim(
 
         instance.on('userStatusUpdated', (_zim, { userStatusList }) => {
           for (const st of userStatusList) {
-            const isOnline = st.onlineStatus === ZIMUserOnlineStatus.Online;
+            const isOnline = st.onlineStatus === zimSdk.ZIMUserOnlineStatus.Online;
             const lastSeenIso =
               st.lastUpdateTime > 0 ? new Date(st.lastUpdateTime).toISOString() : new Date().toISOString();
             callbacksRef.current.onPresenceUpdate(st.userID, isOnline, lastSeenIso);
@@ -203,6 +202,7 @@ export function useZim(
       cancelled = true;
       const z = zimRef.current;
       zimRef.current = null;
+      zimSdkRef.current = null;
       if (z) {
         try {
           z.logout();
@@ -225,17 +225,18 @@ export function useZim(
   const sendTypingSignal = useCallback(
     (peerId: string | undefined, chatId: string, isTyping: boolean) => {
       const zim = zimRef.current;
-      if (!zim || !peerId || status !== 'connected') return;
+      const zimSdk = zimSdkRef.current;
+      if (!zim || !zimSdk || !peerId || status !== 'connected') return;
 
       const encoder = new TextEncoder();
       const cmdMessage = {
-        type: ZIMMessageType.Command,
+        type: zimSdk.ZIMMessageType.Command,
         message: encoder.encode(JSON.stringify({ kind: 'typing', chatId, isTyping })),
       } as ZIMCommandMessage;
 
       zim
-        .sendMessage(cmdMessage, peerId, ZIMConversationType.Peer, {
-          priority: ZIMMessagePriority.Low,
+        .sendMessage(cmdMessage, peerId, zimSdk.ZIMConversationType.Peer, {
+          priority: zimSdk.ZIMMessagePriority.Low,
         })
         .catch(() => {});
     },
@@ -245,17 +246,18 @@ export function useZim(
   const sendRealtimeMessage = useCallback(
     async (peerId: string | undefined, payload: ChatMessage) => {
       const zim = zimRef.current;
-      if (!zim || !peerId || status !== 'connected') return;
+      const zimSdk = zimSdkRef.current;
+      if (!zim || !zimSdk || !peerId || status !== 'connected') return;
 
       const customMsg = {
-        type: ZIMMessageType.Custom,
+        type: zimSdk.ZIMMessageType.Custom,
         subType: 1,
         searchedContent: payload.body.slice(0, 200),
         message: JSON.stringify(payload),
       } as ZIMCustomMessage;
 
-      await zim.sendMessage(customMsg, peerId, ZIMConversationType.Peer, {
-        priority: ZIMMessagePriority.Medium,
+      await zim.sendMessage(customMsg, peerId, zimSdk.ZIMConversationType.Peer, {
+        priority: zimSdk.ZIMMessagePriority.Medium,
         hasReceipt: true,
       });
     },
@@ -265,8 +267,9 @@ export function useZim(
   const markPeerRead = useCallback(
     (peerId: string | undefined) => {
       const zim = zimRef.current;
-      if (!zim || !peerId || status !== 'connected') return;
-      zim.sendConversationMessageReceiptRead(peerId, ZIMConversationType.Peer).catch(() => {});
+      const zimSdk = zimSdkRef.current;
+      if (!zim || !zimSdk || !peerId || status !== 'connected') return;
+      zim.sendConversationMessageReceiptRead(peerId, zimSdk.ZIMConversationType.Peer).catch(() => {});
     },
     [status]
   );

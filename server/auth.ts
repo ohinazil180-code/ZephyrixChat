@@ -338,10 +338,19 @@ export function registerAuthRoutes(app: Express): void {
         const savedChatId = crypto.randomUUID();
         const aiChatId = crypto.randomUUID();
 
+        let isFirstUser = false;
         await withTx(async () => {
+          if (getDatabaseStatus().engine === 'postgres') {
+            await dbRun(`SELECT pg_advisory_xact_lock(?)`, [782341905]);
+          }
+          const accountCount = await dbGet<{ count: number | string }>(
+            `SELECT COUNT(*) AS count FROM users WHERE deleted_at IS NULL AND id NOT LIKE 'bot_%'`
+          );
+          isFirstUser = Number(accountCount?.count || 0) === 0;
+
           await dbRun(
-            `INSERT INTO users (id, email, password_hash, username, display_name, phone, country, bio, avatar_url, preferred_locale, last_seen_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO users (id, email, password_hash, username, display_name, phone, country, bio, avatar_url, preferred_locale, is_admin, last_seen_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               userId,
               email,
@@ -353,6 +362,7 @@ export function registerAuthRoutes(app: Express): void {
               bio,
               avatarUrl || null,
               preferredLocale,
+              isFirstUser ? 1 : 0,
               now,
               now,
             ]
@@ -419,7 +429,7 @@ export function registerAuthRoutes(app: Express): void {
       const cleanId = parsed.data.identifier.trim().toLowerCase().replace(/^@/, '');
       try {
         const userRow = await dbGet<Record<string, unknown>>(
-          `SELECT * FROM users WHERE (email = ? OR username = ?) AND deleted_at IS NULL LIMIT 1`,
+          `SELECT * FROM users WHERE (LOWER(email) = ? OR username = ?) AND deleted_at IS NULL LIMIT 1`,
           [cleanId, cleanId]
         );
 

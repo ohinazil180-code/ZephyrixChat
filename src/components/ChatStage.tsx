@@ -384,17 +384,25 @@ export const ChatStage: React.FC<ChatStageProps> = ({
     e.target.value = '';
     if (files.length === 0) return;
 
-    setComposerError(null);
+    const availableSlots = Math.max(0, 6 - pendingAttachments.length);
+    if (availableSlots === 0) {
+      setComposerError('You can attach up to 6 files per message.');
+      return;
+    }
+
+    const filesToUpload = files.slice(0, availableSlots);
+    setComposerError(
+      files.length > availableSlots ? `Only ${availableSlots} more file(s) can be attached.` : null
+    );
     setUploading(true);
     try {
-      const uploaded: MessageAttachment[] = [];
-      for (const file of files.slice(0, 6)) {
-        const att = await uploadMediaFile(file);
-        uploaded.push(att);
+      for (const file of filesToUpload) {
+        const attachment = await uploadMediaFile(file);
+        setPendingAttachments((previous) => [...previous, attachment].slice(0, 6));
       }
-      setPendingAttachments((prev) => [...prev, ...uploaded].slice(0, 6));
     } catch (err) {
-      setComposerError(err instanceof ApiError ? err.message : t.uploadError);
+      const reason = err instanceof ApiError ? err.message : t.uploadError;
+      setComposerError(`Some files could not be uploaded. Successfully uploaded files are still attached. ${reason}`);
     } finally {
       setUploading(false);
     }
@@ -893,6 +901,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 {chat.type === 'ai' && <BotBadge size="sm" isVerified={true} />}
                 {chat.type === 'direct' && chat.peer?.verified && <VerifiedBadge size="sm" />}
                 {chat.type === 'direct' && chat.peer?.developerBadge && <DeveloperBadge size="sm" />}
+                {(chat.type === 'group' || chat.type === 'channel') && chat.isVerified && <VerifiedBadge size="sm" />}
                 {chat.assignedBotName && (
                   <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-500 text-[10px] font-bold flex items-center gap-1">
                     <Bot className="w-3 h-3" />
@@ -937,16 +946,27 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           )}
 
           {chat.type === 'group' && (
-            <button
-              type="button"
-              onClick={() => onStartCall('group')}
-              title={t.groupCall}
-              aria-label={t.groupCall}
-              className="min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold bg-indigo-600/10 text-indigo-600 dark:text-sky-400 hover:bg-indigo-600/20 transition-colors"
-            >
-              <Video className="w-4 h-4" />
-              <span className="hidden sm:inline">{t.groupCall}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onStartCall('audio')}
+                title={`${t.groupCall} · ${t.audioCall}`}
+                aria-label={`${t.groupCall} · ${t.audioCall}`}
+                className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-sky-400 transition-colors"
+              >
+                <Phone className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onStartCall('group')}
+                title={t.groupCall}
+                aria-label={t.groupCall}
+                className="min-h-[44px] px-3 rounded-xl flex items-center gap-2 text-xs font-semibold bg-indigo-600/10 text-indigo-600 dark:text-sky-400 hover:bg-indigo-600/20 transition-colors"
+              >
+                <Video className="w-4 h-4" />
+                <span className="hidden sm:inline">{t.groupCall}</span>
+              </button>
+            </>
           )}
 
           <button

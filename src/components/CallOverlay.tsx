@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ZegoUIKitPrebuilt } from '@zegocloud/zego-uikit-prebuilt';
 import { Phone, PhoneIncoming, PhoneOff, Video, AlertCircle, X } from 'lucide-react';
-import { ZIM } from 'zego-zim-web';
 import { translations } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import type {
@@ -12,6 +10,8 @@ import type {
 } from '../types/zephyrix';
 import { Avatar } from './Avatar';
 
+type ZegoRoomClient = { destroy: () => void };
+
 interface CallOverlayProps {
   locale: Locale;
   user: UserProfile;
@@ -21,6 +21,8 @@ interface CallOverlayProps {
   onAcceptIncoming: (invite: IncomingCallInvite) => void;
   onDeclineIncoming: (invite: IncomingCallInvite) => void;
   onEndCall: () => void;
+  callStartError: string | null;
+  onDismissCallError: () => void;
 }
 
 export const CallOverlay: React.FC<CallOverlayProps> = ({
@@ -32,10 +34,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onAcceptIncoming,
   onDeclineIncoming,
   onEndCall,
+  callStartError,
+  onDismissCallError,
 }) => {
   const t = translations[locale];
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const zpRef = useRef<ZegoUIKitPrebuilt | null>(null);
+  const zpRef = useRef<ZegoRoomClient | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -46,15 +50,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
     const startRoom = async () => {
       try {
-        const tokenResp = await apiFetch<{
-          appID: number;
-          token: string;
-          userID: string;
-          userName: string;
-        }>('/api/v1/zego/token', { method: 'POST' });
+        const [tokenResp, zegoSdk, zimSdk] = await Promise.all([
+          apiFetch<{
+            appID: number;
+            token: string;
+            userID: string;
+            userName: string;
+          }>('/api/v1/zego/token', { method: 'POST' }),
+          import('@zegocloud/zego-uikit-prebuilt'),
+          import('zego-zim-web'),
+        ]);
 
         if (cancelled || !containerRef.current) return;
 
+        const { ZegoUIKitPrebuilt } = zegoSdk;
         const kitToken = ZegoUIKitPrebuilt.generateKitTokenForProduction(
           tokenResp.appID,
           tokenResp.token,
@@ -65,7 +74,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
         const zp = ZegoUIKitPrebuilt.create(kitToken);
         zpRef.current = zp;
-        zp.addPlugins({ ZIM });
+        zp.addPlugins({ ZIM: zimSdk.ZIM });
 
         zp.joinRoom({
           container: containerRef.current,
@@ -111,6 +120,23 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   return (
     <>
+      {callStartError && !activeCall && (
+        <div
+          role="alert"
+          className="fixed inset-x-4 top-4 z-50 mx-auto flex max-w-xl items-start justify-between gap-4 rounded-2xl border border-rose-500/25 bg-rose-950/95 px-4 py-3 text-sm text-rose-100 shadow-xl"
+        >
+          <p className="min-w-0 flex-1">{callStartError}</p>
+          <button
+            type="button"
+            onClick={onDismissCallError}
+            aria-label={t.close}
+            className="min-h-8 min-w-8 rounded-lg hover:bg-white/10"
+          >
+            <X className="mx-auto size-4" />
+          </button>
+        </div>
+      )}
+
       {/* Incoming Call Ringing Card */}
       {incomingCall && !activeCall && (
         <div className="fixed inset-x-4 bottom-6 sm:inset-auto sm:top-6 sm:right-6 z-50 w-auto sm:w-[360px] rounded-2xl border border-slate-200 dark:border-white/15 bg-white/95 dark:bg-[#121A2B]/95 backdrop-blur-xl shadow-2xl p-5 space-y-4">
@@ -168,7 +194,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               <div className="min-w-0">
                 <p className="font-display text-sm font-semibold truncate">{activeCall.title}</p>
                 <p className="text-xs text-slate-400">
-                  {activeCall.isGroup ? t.groupCall : activeCall.callType === 'audio' ? t.audioCall : t.videoCall}
+                  {activeCall.isGroup && activeCall.callType === 'audio'
+                    ? `${t.groupCall} · ${t.audioCall}`
+                    : activeCall.isGroup
+                      ? t.groupCall
+                      : activeCall.callType === 'audio'
+                        ? t.audioCall
+                        : t.videoCall}
                 </p>
               </div>
             </div>
